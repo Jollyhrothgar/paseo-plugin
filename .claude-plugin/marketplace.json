@@ -1,0 +1,15 @@
+{
+  "name": "paseo-plugin",
+  "description": "The paseo Claude Code plugin, installable on its own.",
+  "owner": {
+    "name": "Mike Beaumier",
+    "url": "https://github.com/Jollyhrothgar"
+  },
+  "plugins": [
+    {
+      "name": "paseo",
+      "source": "./",
+      "description": "Manage a Paseo workspace from Claude: place work in titled worktree workspaces, launch and follow agents, message them, rename, move and clean up; and Lumbergh, which plans multi-agent work with you and runs it on Paseo."
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "paseo",
+  "description": "Manage a Paseo workspace from Claude: place work in titled worktree workspaces, launch and follow agents, message them, rename, move and clean up; and Lumbergh, which plans multi-agent work with you and runs it on Paseo.",
+  "author": {
+    "name": "Mike Beaumier",
+    "url": "https://github.com/Jollyhrothgar"
+  },
+  "repository": "https://github.com/Jollyhrothgar/paseo-plugin",
+  "license": "MIT"
+}
