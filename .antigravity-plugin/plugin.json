@@ -1,0 +1,6 @@
+{
+  "name": "paseo",
+  "description": "Manage a Paseo workspace, and connect terminal sessions and Paseo agents with project message boards.",
+  "author": { "name": "Mike Beaumier", "url": "https://github.com/Jollyhrothgar" },
+  "repository": "https://github.com/Jollyhrothgar/paseo-plugin"
+}

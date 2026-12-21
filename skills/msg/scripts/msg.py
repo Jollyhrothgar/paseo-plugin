@@ -1,27 +1,36 @@
 #!/usr/bin/env python3
-"""Message boards that connect Claude Code sessions and Paseo agents.
+"""Message boards that connect Claude Code, Antigravity and Paseo agents.
 
 One board per project, shared by every worktree of the repo. A board is an
 append-only JSONL file; there is no server.
 
   post   leaves a note on the board. Wakes nobody; members see it at their
          next prompt.
-  send   goes to one member and wakes it: a Paseo agent through `paseo send`,
-         a Claude Code session through the background hook in hooks/hooks.json.
-         It is recorded on the recipient's board.
+  send   goes to one agent and wakes it: a Paseo agent (any provider) through
+         `paseo send`, a Claude Code session through the background hook in
+         hooks/hooks.json. An `agy` session in a terminal cannot be woken; its
+         hook delivers when its turn ends or at its next prompt. The message is
+         recorded on the recipient's board.
 
 Who is speaking comes from the environment, so there is nothing to configure:
 PASEO_AGENT_ID (a Paseo agent), else CLAUDE_CODE_SESSION_ID (Claude Code in a
-terminal or the desktop app), else a person at a shell. `--as <name>` names any
-other CLI, which can post and read but cannot be woken.
+terminal or the desktop app), else ANTIGRAVITY_CONVERSATION_ID (agy), else a
+person at a shell. `--as <name>` names any other CLI, which can post and read
+but cannot be woken.
+
+Names. Every agent has one without being given one: its own title when that is
+short, else the title of its Paseo workspace, else its branch, plus the kind of
+agent (`prep-brief-deloitte-agy`). `claude -n <name>` and `/rename` win for a
+Claude Code session, and `name` sets one for any agent.
 
 Usage:
-  msg.py join [--name <name>]          join this project's board
-  msg.py leave
-  msg.py who [--all]                   members, and live Paseo agents here
+  msg.py who [--all]                   who can be messaged on this project
+  msg.py name [<agent>] <new name>     name yourself, or another agent
+  msg.py send <agent> <text | ->       <agent>: name, ID, or a unique part of
+                                       a name or title
   msg.py post <text | ->               note for the whole project
-  msg.py send <name | agent id> <text | ->
   msg.py read [-n 20]                  recent messages; marks them read
+  msg.py join [--name <name>] | leave
   msg.py boards
 
 Common options: --project <path> (default: current directory), --as <name>.
@@ -53,7 +62,10 @@ PASEO_HOME = Path(os.environ.get("PASEO_HOME") or Path.home() / ".paseo")
 MAX_TEXT = 8000            # hook output is cut at 10,000 characters
 DIGEST_CHARS = 6000
 WAKE_LIMIT, WAKE_WINDOW = 10, 600   # wakes per sender and recipient, seconds
-STALE_DAYS = 7
+STALE_HOURS = 24           # a silent session older than this is hidden from `who`
+TAGS = {"antigravity": "agy"}
+STOPWORDS = set("a an and are at by can do for from had has have how i in is it its me my of on "
+                "or our so that the this to up us want was we what with you your".split())
 
 
 class MsgError(Exception):
@@ -145,6 +157,96 @@ def board_for(path: str) -> str:
     return f"{slug(name) or 'project'}-{hashlib.sha256(root.encode()).hexdigest()[:6]}"
 
 
+def workspace_title(cwd: str) -> str | None:
+    """Title of the Paseo workspace holding this folder, when it has one."""
+    cwd = os.path.realpath(os.path.expanduser(cwd))
+    best = ("", None)
+    for f in ("workspaces.v2.json", "workspaces.json"):
+        rows = load(PASEO_HOME / "projects" / f)
+        if rows is None:
+            continue
+        for w in rows:
+            top = os.path.realpath(w.get("cwd") or "/nonexistent")
+            if (cwd == top or cwd.startswith(top + os.sep)) and not w.get("archivedAt") \
+                    and len(top) >= len(best[0]) and w.get("title"):
+                best = (top, w["title"])
+        break
+    return best[1]
+
+
+# ----------------------------------------------------------------------- names
+
+
+def topic(text: str) -> str:
+    """Three telling words of a title: '[Feat] Tabs from Audio' -> tabs-audio."""
+    words: list[str] = []
+    for w in slug_words(re.sub(r"^\s*\[[^\]]*\]", "", text)):
+        if w not in STOPWORDS and w not in words:
+            words.append(w)
+    return "-".join(words[:3])
+
+
+def slug_words(text: str) -> list[str]:
+    return [w for w in re.split(r"[^a-z0-9]+", re.sub(r"['\u2019]", "", text.lower())) if w]
+
+
+def session_name(kind: str, cwd: str, title: str | None) -> str:
+    """Name for a terminal session that nobody named."""
+    if title and slug(title):
+        return slug(title)
+    about = topic(workspace_title(cwd) or "") or slug(
+        git(cwd, "branch", "--show-current") or Path(cwd).name)[:24].strip("-")
+    return f"{about or 'session'}-{kind}"
+
+
+def agent_names(agents: list[dict]) -> dict[str, str]:
+    """A distinct name for each Paseo agent, from what Paseo already shows.
+
+    Paseo titles an unnamed agent with the start of its prompt, so a long title
+    says less than the workspace's. Agents that end up alike fall back to their
+    own title, then to a piece of their ID.
+    """
+    given = {m["key"]: m["name"] for m in members()
+             if m["kind"] == "agent" and not m.get("auto")}
+    names: dict[str, str] = {}
+    own: dict[str, str] = {}
+    titles: dict[str, str | None] = {}
+    for a in agents:
+        tag = (a.get("provider") or "agent").split("/")[0]
+        tag = TAGS.get(tag, tag)
+        title = a.get("name") or ""
+        cwd = a.get("cwd") or ""
+        own[a["id"]] = f"{topic(title) or a['id'][:7]}-{tag}"
+        if a["id"] in given:
+            names[a["id"]] = given[a["id"]]
+        elif title and len(title.split()) <= 4 and "?" not in title and slug(title):
+            names[a["id"]] = slug(title)
+        else:
+            if cwd not in titles:
+                titles[cwd] = workspace_title(cwd)
+            about = topic(titles[cwd] or "")
+            names[a["id"]] = f"{about}-{tag}" if about else own[a["id"]]
+    others = {m["name"] for m in members()
+              if m["kind"] != "agent" and not m.get("ended")}
+    is_open = {a["id"]: a.get("status") != "closed" for a in agents}
+
+    def alike():
+        """Agents that must change: an open one gives way only to open ones."""
+        every: dict[str, int] = {}
+        live: dict[str, int] = {}
+        for i, n in names.items():
+            every[n] = every.get(n, 0) + 1
+            live[n] = live.get(n, 0) + is_open[i]
+        return [i for i, n in names.items() if i not in given and (
+            n in others or (live if is_open[i] else every)[n] > 1)]
+
+    for i in alike():
+        names[i] = own[i]
+    for i in alike():
+        names[i] = f"{names[i]}-{i[:4]}"
+    return names
+
+
 # --------------------------------------------------------------------- members
 
 
@@ -166,18 +268,25 @@ def my_id(as_name: str | None) -> str:
         return f"agent-{os.environ['PASEO_AGENT_ID']}"
     if os.environ.get("CLAUDE_CODE_SESSION_ID"):
         return f"claude-{os.environ['CLAUDE_CODE_SESSION_ID']}"
+    if os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return f"agy-{os.environ['ANTIGRAVITY_CONVERSATION_ID']}"
     return f"person-{slug(getpass.getuser())}"
 
 
 def ensure_member(mid: str, cwd: str, name: str | None = None,
-                  move: bool = False) -> dict:
-    """The caller's member record, created on first use. Caller holds the lock."""
+                  move: bool = False, title: str | None = None) -> dict:
+    """The caller's member record, created on first use. Caller holds the lock.
+
+    `name` was chosen by someone; `title` is what the session is called in its
+    own app. Either sticks. Otherwise the name is worked out and may change.
+    """
     kind, _, key = mid.partition("-")
     me = load(member_path(mid))
     if me and not name and not move:
         return me
     board = me["board"] if me and not move else board_for(cwd)
-    taken = {m["name"] for m in members() if m["id"] != mid}
+    taken = {m["name"] for m in members() if m["id"] != mid and not m.get("ended")}
+    auto = False
     if name:
         name = slug(name)
         if not name:
@@ -185,18 +294,23 @@ def ensure_member(mid: str, cwd: str, name: str | None = None,
         if name in taken:
             raise MsgError(f"@{name} is taken; pick another name")
     elif me:
-        name = me["name"]
+        name, auto = me["name"], me.get("auto", False)
     elif kind in ("cli", "person"):
         name = key
     else:
-        where = git(cwd, "branch", "--show-current") or Path(cwd).name
-        name = f"{slug(where)[:24].strip('-')}-{key[:4]}"
+        auto = not title
+        if kind == "agent":
+            name = agent_names(paseo_agents()).get(key) or f"agent-{key[:7]}"
+        else:
+            name = session_name(kind, cwd, title)
+        if name in taken:
+            name = f"{name}-{key[:4]}"
     if name in taken:
         raise MsgError(f"@{name} is taken; use `join --name <name>`")
     msgs = messages(board)
     fresh = not me or me["board"] != board
-    me = {"id": mid, "kind": kind, "key": key, "name": name, "board": board,
-          "cwd": cwd, "seen": time.time(),
+    me = {**(me or {}), "id": mid, "kind": kind, "key": key, "name": name,
+          "auto": auto, "board": board, "cwd": cwd, "seen": time.time(),
           "cursor": (msgs[-1]["n"] if msgs else 0) if fresh else me["cursor"],
           "pushed": [] if fresh else me["pushed"]}
     save(member_path(mid), me)
@@ -219,8 +333,11 @@ def mark_read(me: dict) -> None:
 # ------------------------------------------------------------------ formatting
 
 
-def reply_command(name: str) -> str:
-    return f'python3 "{Path(__file__).resolve()}" send {name} "<text>"'
+def reply_command(m: dict) -> str:
+    # A Paseo agent's worked-out name can change; its ID cannot.
+    kind, _, key = m["from_id"].partition("-")
+    to = key[:8] if kind == "agent" else m["from"]
+    return f'python3 "{Path(__file__).resolve()}" send {to} "<text>"'
 
 
 def show(m: dict, board: str | None = None) -> str:
@@ -250,7 +367,7 @@ def digest(msgs: list[dict], board: str) -> str:
     direct = [m for m in msgs if m.get("to_id")]
     if direct:
         lines.append("Reply only if it needs one: "
-                     + reply_command(direct[-1]["from"]))
+                     + reply_command(direct[-1]))
     return "\n".join(lines)
 
 
@@ -319,7 +436,7 @@ def listen(mid: str, poll: float = 1.0) -> int:
         last = None
         while os.getppid() == parent:
             me = load(member_path(mid))
-            if not me:
+            if not me or me.get("ended"):      # left, or /clear
                 return 0
             try:
                 st = board_file(me["board"]).stat()
@@ -357,11 +474,42 @@ def cmd_join(args, mid, cwd):
     with lock():
         me = ensure_member(mid, cwd, args.name, move=True)
         recent = messages(me["board"])[-5:]
+    if args.name:
+        show_name(me, args.name)
     print(f"joined {me['board']} as @{me['name']}")
-    if me["kind"] == "claude":
+    if me["kind"] == "claude" and not is_listening(mid):
         print("direct messages will wake this session once this turn ends")
     for m in recent:
         print(show(m))
+
+
+def show_name(m: dict, name: str) -> None:
+    """Carry a chosen name into the app that shows the agent."""
+    if m["kind"] == "agent":
+        exe = paseo_bin()
+        out = exe and subprocess.run([exe, "agent", "update", m["key"], "--name", name],
+                                     capture_output=True, text=True, timeout=30)
+        if not out or out.returncode != 0:
+            print("named on the board only; Paseo did not take the name")
+    elif m["kind"] == "claude":
+        with lock():   # the next UserPromptSubmit hook hands it to Claude Code
+            rec = load(member_path(m["id"]))
+            save(member_path(m["id"]), {**rec, "retitle": name})
+
+
+def cmd_name(args, mid, cwd):
+    if len(args.words) > 2:
+        raise MsgError('quote a name with spaces: name [<agent>] "<new name>"')
+    new = args.words[-1]
+    target = {"id": mid, "cwd": cwd, "board": None}
+    if len(args.words) == 2:
+        target = find_agent(args.words[0], directory(cwd, closed=True))
+    with lock():
+        old = load(member_path(target["id"]))
+        m = ensure_member(target["id"], target["cwd"], new)
+    show_name(m, new)
+    was = target.get("name") or (old or {}).get("name")
+    print(f"@{m['name']}" + (f" (was @{was})" if was and was != m["name"] else ""))
 
 
 def cmd_leave(args, mid, cwd):
@@ -370,40 +518,115 @@ def cmd_leave(args, mid, cwd):
     print("left")
 
 
-def cmd_who(args, mid, cwd):
-    board = board_for(cwd)
+def ago(t: float) -> str:
+    s = max(0, time.time() - t)
+    return next(f"{int(s // n)}{u}" for n, u in
+                ((86400, "d"), (3600, "h"), (60, "m"), (1, "s")) if s >= n or n == 1)
+
+
+def directory(cwd: str, closed: bool = False) -> list[dict]:
+    """Everyone who can be messaged, this project's first."""
+    here = board_for(cwd)
     joined = members()
-    agents = {a["id"]: a for a in paseo_agents()}
-    cutoff = time.time() - STALE_DAYS * 86400
-    for m in joined:
-        if m["board"] != board and not args.all:
-            continue
-        if m["kind"] == "agent":
-            a = agents.pop(m["key"], None)
-            state = f"paseo agent, {a['status']}" if a else "paseo agent, gone"
-        elif m["kind"] == "claude":
-            on = is_listening(m["id"])
-            if not on and m["seen"] < cutoff and not args.all:
-                continue
-            state = "claude session, " + ("listening" if on else "not listening")
-        else:
-            state = m["kind"]
-        you = "  (you)" if m["id"] == mid else ""
-        where = f"  [{m['board']}]" if args.all else ""
-        print(f"@{m['name']:<30} {state}{where}{you}")
+    known = {m["id"]: m for m in joined}
+    agents = paseo_agents()
+    names = agent_names(agents)
     boards: dict[str, str | None] = {}
-    for a in agents.values():
-        if a.get("status") == "closed" and not args.all:
+    rows = []
+    for a in agents:
+        status = a.get("status") or "unknown"
+        if status == "closed" and not closed:
             continue
-        folder = a.get("cwd") or ""
+        rec = known.get(f"agent-{a['id']}")
+        folder = os.path.expanduser(a.get("cwd") or "")
         if folder not in boards:
             try:
                 boards[folder] = board_for(folder)
-            except MsgError:
+            except MsgError:       # its worktree is gone
                 boards[folder] = None
-        if boards[folder] == board or args.all:
-            short = a.get("shortId") or a["id"][:7]
-            print(f"@{short:<30} paseo agent, {a.get('status')}: {a.get('name')}")
+        rows.append({
+            "id": f"agent-{a['id']}", "kind": "agent", "key": a["id"],
+            "name": names[a["id"]], "board": rec["board"] if rec else boards[folder],
+            "cwd": folder, "status": status, "closed": status == "closed",
+            "state": f"paseo, {status}", "short": a["id"][:7],
+            "about": a.get("name") or ""})
+    for m in joined:
+        if m["kind"] == "agent":
+            continue
+        on = m["kind"] == "claude" and is_listening(m["id"])
+        gone = not on and (bool(m.get("ended")) or
+                           m["kind"] in ("claude", "agy")
+                           and time.time() - m["seen"] > STALE_HOURS * 3600)
+        if gone and not closed:
+            continue
+        state = {"claude": "claude, " + ("listening" if on else "not listening"),
+                 "agy": "agy, reads at its next prompt",
+                 "person": "person"}.get(m["kind"], "reads when it checks")
+        rows.append({**m, "closed": gone, "short": "",
+                     "state": "ended" if gone else state,
+                     "about": f"{workspace_title(m['cwd']) or Path(m['cwd']).name}"
+                              f", seen {ago(m['seen'])} ago"})
+    return sorted(rows, key=lambda r: (r["board"] != here, r["board"] or "~",
+                                       r["closed"], r["name"]))
+
+
+def find_agent(who: str, rows: list[dict], me: str = "") -> dict:
+    """By name or ID, else by a part of a name or title that fits only one.
+
+    A partial match looks at this project's open agents, then at every open
+    agent, then at closed ones. `rows` comes from directory(), in that order.
+    """
+    who = who.lstrip("@")
+    exact = [r for r in rows if who in (r["name"], r["key"])
+             or r["kind"] == "agent" and len(who) >= 6 and r["key"].startswith(who)]
+    exact = [r for r in exact if not r["closed"]] or exact
+    if len(exact) == 1:
+        return exact[0]
+    if exact:
+        hits = exact
+    else:
+        want = slug(who)
+        fits = [r for r in rows if want and r["id"] != me and (
+            want in r["name"] or r["kind"] == "agent" and want in slug_all(r["about"]))]
+        home = rows[0]["board"] if rows else None
+        groups = ([r for r in fits if not r["closed"] and r["board"] == home],
+                  [r for r in fits if not r["closed"]], fits)
+        hits = next((g for g in groups if g), [])
+        if len(hits) == 1:
+            return hits[0]
+    if not hits:
+        raise MsgError(f"nobody matches {who}; run `who --all`")
+    raise MsgError(f"{who} fits {len(hits)} agents: "
+                   + ", ".join(f"@{r['name']}" for r in hits[:8]))
+
+
+def slug_all(text: str) -> str:
+    return "-".join(slug_words(text))
+
+
+def cmd_who(args, mid, cwd):
+    here = board_for(cwd)
+    rows = directory(cwd, closed=args.all)
+    shown = rows if args.all else [r for r in rows if r["board"] == here]
+    if args.json:
+        keep = ("name", "id", "board", "state", "closed", "about", "cwd")
+        print(json.dumps([{**{k: r[k] for k in keep}, "you": r["id"] == mid}
+                          for r in shown], indent=1))
+        return
+    board = None
+    for r in shown:
+        if r["board"] != board:
+            board = r["board"]
+            print(f"{board or '(folder is gone)'}"
+                  f"{'  (this project)' if board == here else ''}")
+        you = "  (you)" if r["id"] == mid else ""
+        print(f"  @{r['name']:<32} {r['state']:<30} {r['short']:<8}"
+              f"{r['about'][:60]}{you}")
+    if not shown:
+        print(f"nobody on {here}")
+    elsewhere = sum(1 for r in rows if r["board"] != here)
+    if elsewhere and not args.all:
+        print(f"{elsewhere} more on other projects: who --all")
 
 
 def cmd_post(args, mid, cwd):
@@ -415,44 +638,15 @@ def cmd_post(args, mid, cwd):
     print(f"posted #{m['n']} to {board}")
 
 
-def find_recipient(who: str, joined: list[dict], agents: list[dict]) -> dict:
-    """A member by name, else a Paseo agent by ID, ID prefix or exact title."""
-    who = who.lstrip("@")
-    for m in joined:
-        if who == m["name"]:
-            return m
-    hits = [a for a in agents if a["id"] == who or a.get("name") == who
-            or (len(who) >= 6 and a["id"].startswith(who))]
-    if len(hits) > 1:
-        raise MsgError(f"{who} matches {len(hits)} agents; use the ID")
-    if not hits:
-        raise MsgError(f"nobody called {who}; run `who`. A Claude Code session "
-                       "has to `join` before it can be messaged")
-    a = hits[0]
-    known = load(member_path(f"agent-{a['id']}"))
-    return known or {"id": f"agent-{a['id']}", "kind": "agent", "key": a["id"],
-                     "name": a.get("shortId") or a["id"][:7], "board": None,
-                     "cwd": a.get("cwd") or ""}
-
-
 def cmd_send(args, mid, cwd):
     text = text_arg(args.text)
-    joined = members()
-    target = args.to.lstrip("@")
-    known = next((m for m in joined if m["name"] == target), None)
-    agents = paseo_agents() if not known or known["kind"] == "agent" else []
-    to = find_recipient(target, joined, agents)
+    to = find_agent(args.to, directory(cwd, closed=True), mid)
     if to["id"] == mid:
-        raise MsgError("that is you")
-    if to["kind"] == "agent":
-        live = next((a for a in agents if a["id"] == to["key"]), None)
-        if not live:
-            raise MsgError(f"Paseo does not list @{to['name']} (archived, or "
-                           "the daemon is down)")
-        if live.get("status") == "closed" and not args.reopen:
-            raise MsgError(f"@{to['name']} is closed; --reopen starts it again "
-                           "with its old conversation")
-    board = to["board"] or board_for(to["cwd"])
+        raise MsgError(f"@{to['name']} is you")
+    if to["kind"] == "agent" and to["closed"] and not args.reopen:
+        raise MsgError(f"@{to['name']} is closed; --reopen starts it again "
+                       "with its old conversation")
+    board = to["board"] or board_for(cwd)
     now = time.time()
     with lock():
         me = ensure_member(mid, cwd)
@@ -485,7 +679,7 @@ def cmd_send(args, mid, cwd):
         print(f"sent #{m['n']} to @{to['name']} (listening)")
         return 0
     print(f"#{m['n']} is on {board}, but @{to['name']} is not listening. "
-          "It will see it when its current turn ends or it next runs.")
+          "It will see it when its current turn ends or at its next prompt.")
     return 1
 
 
@@ -512,19 +706,105 @@ def cmd_boards(args, mid, cwd):
                   f"{show(msgs[-1])[:90]}")
 
 
-def cmd_hook(args, mid, cwd):
-    """Called by hooks/hook.sh with the member ID it found."""
-    if args.event == "listen":
-        return 0 if args.member.startswith("agent-") else listen(args.member)
+def register(mid: str, data: dict) -> dict | None:
+    """Name and list a session when it starts, so others can find it."""
+    if os.environ.get("PASEO_MSG_AUTO") == "0":
+        return load(member_path(mid))
+    if mid.startswith("claude-") and os.environ.get(
+            "CLAUDE_CODE_ENTRYPOINT", "cli") not in ("cli", "claude-desktop"):
+        return load(member_path(mid))      # `claude -p` and SDK runs
+    paths = data.get("workspacePaths") or []
+    cwd = data.get("cwd") or (paths[0] if paths else os.getcwd())
+    title = data.get("session_title")
     with lock():
-        me = load(member_path(args.member))
-        new = unread(me) if me else []
+        me = ensure_member(mid, os.path.realpath(cwd), title=title)
+        if me.get("ended"):
+            me.pop("ended")
+            if me["name"] in {m["name"] for m in members()
+                              if m["id"] != mid and not m.get("ended")}:
+                me["name"] = f"{me['name'][:35]}-{me['key'][:4]}"
+            save(member_path(mid), me)
+    return me
+
+
+def follow_title(me: dict, title: str | None) -> str | None:
+    """Keep the board name and the session's own title in step.
+
+    A new title (`/rename`) renames the member. A name set with `name` is
+    returned for Claude Code to show. Caller holds the lock.
+    """
+    if me.get("retitle"):
+        new = me.pop("retitle")
+        me["title"] = new
+        save(member_path(me["id"]), me)
+        return new
+    if title and title != me.get("title"):
+        me["title"] = title
+        taken = {m["name"] for m in members() if m["id"] != me["id"] and not m.get("ended")}
+        if slug(title) and slug(title) not in taken:
+            me.update(name=slug(title), auto=False)
+        save(member_path(me["id"]), me)
+    return None
+
+
+def cmd_hook(args, mid, cwd):
+    """Called by hooks/hook.sh (Claude Code) and hooks/agy.sh (Antigravity).
+
+    Reads the hook's JSON from stdin. Never fails a session's turn.
+    """
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError:
+        data = {}
+    event, member = args.event, args.member
+    starting = data.get("hook_event_name") == "SessionStart" or event == "PreInvocation"
+    me = register(member, data) if starting and not member.startswith("agent-") \
+        else load(member_path(member))
+    if not me:
+        return 0
+    if event == "listen":
+        return 0 if me["kind"] != "claude" else listen(member)
+    if event == "SessionEnd":
+        with lock():
+            me = load(member_path(member))
+            if me:
+                save(member_path(member), {**me, "ended": time.time()})
+        return 0
+    with lock():
+        me = load(member_path(member))
+        title = follow_title(me, data.get("session_title")) \
+            if event == "UserPromptSubmit" else None
+        new = unread(me)
+        if event == "Stop":        # agy: only direct mail is worth another turn
+            new = new if any(m.get("to_id") for m in new) else []
+        first = not me.get("told")
+        me["told"] = True
         if new:
             mark_read(me)
+        else:
+            me["seen"] = time.time()
+            save(member_path(member), me)
+    parts = []
+    if first and me["kind"] != "agent" and event in ("SessionStart", "PreInvocation"):
+        parts.append(f"This session is @{me['name']} on the {me['board']} message "
+                     "board, where other agents can message it. The msg skill "
+                     "lists and messages them.")
     if new:
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": args.event,
-            "additionalContext": digest(new, me["board"])}}))
+        parts.append(digest(new, me["board"]))
+    text = "\n\n".join(parts)
+    if args.agy:
+        out = {}
+        if text:
+            out = ({"decision": "continue", "reason": text} if event == "Stop" else
+                   {"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
+        print(json.dumps(out))
+    elif text or title:
+        body = {"hookEventName": event}
+        if text:
+            body["additionalContext"] = text
+        if title:
+            body["sessionTitle"] = title
+        print(json.dumps({"hookSpecificOutput": body}))
     return 0
 
 
@@ -541,7 +821,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("leave", parents=[common])
     p = sub.add_parser("who", parents=[common])
     p.add_argument("--all", action="store_true",
-                   help="every project, closed agents and old sessions too")
+                   help="every project, closed agents and ended sessions too")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("name", parents=[common])
+    p.add_argument("words", nargs="+", metavar="[agent] name")
     p = sub.add_parser("post", parents=[common])
     p.add_argument("text", nargs="+")
     p = sub.add_parser("send", parents=[common])
@@ -553,6 +836,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-n", type=int, default=20)
     sub.add_parser("boards", parents=[common])
     p = sub.add_parser("hook", parents=[common])
+    p.add_argument("--agy", action="store_true")
     p.add_argument("event")
     p.add_argument("member")
     args = ap.parse_args(argv)

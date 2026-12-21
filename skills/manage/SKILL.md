@@ -111,8 +111,9 @@ reporting line, put the receiver's agent ID in the sender's prompt with the
 exact report format you want back.
 
 **Terminal sessions, and notes for a whole project.** `paseo send` reaches
-only Paseo agents. To connect a Claude Code session in a terminal with agents,
-or to leave a note every agent on a project will see, use `paseo:msg`.
+only Paseo agents, by ID. To find an agent by name, reach a Claude Code or `agy`
+session in a terminal, or leave a note every agent on a project will see, use
+`paseo:msg`.
 
 **Parent and child.** An agent that runs `paseo run` (or `create_agent`)
 gets a native child: `ParentAgentId` is the caller, the child lands in the

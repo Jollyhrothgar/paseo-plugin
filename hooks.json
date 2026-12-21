@@ -1,0 +1,10 @@
+{
+  "paseo-msg": {
+    "PreInvocation": [
+      { "type": "command", "command": "./hooks/agy.sh PreInvocation", "timeout": 10 }
+    ],
+    "Stop": [
+      { "type": "command", "command": "./hooks/agy.sh Stop", "timeout": 10 }
+    ]
+  }
+}
