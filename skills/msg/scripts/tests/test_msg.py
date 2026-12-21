@@ -189,12 +189,12 @@ class Hooks(Base):
         self.msg("s1", "post", "a note")
         time.sleep(1.3)
         self.assertIsNone(p.poll(), "a post must not wake anyone")
-        self.assertIn("(listening)", self.msg("s1", "send", "two", "review please"))
+        self.assertIn("sent to @two", self.msg("s1", "send", "two", "review please"))
         _, err = p.communicate(timeout=5)
         self.assertEqual(p.returncode, 2)
         self.assertIn("review please", err)
         self.assertIn("a note", err)
-        self.assertIn("send one", err)
+        self.assertRegex(err, r"reply alpha-\w+#2 ")
         _, out, _ = self.fire("s3", "UserPromptSubmit")
         self.assertNotIn("review please", out)
 
@@ -222,7 +222,7 @@ class PaseoAgents(Base):
         self.msg("s1", "send", AGENT[:7], "-", stdin="line 1\nline 2")
         self.assertIn(f"send\n{AGENT}\n--behavior\nqueue\n--no-wait", self.sent())
         self.assertIn("line 1\nline 2", self.sent())
-        self.assertIn("send one", self.sent())
+        self.assertRegex(self.sent(), r"reply alpha-\w+#1 ")
 
     def test_agent_replies_and_does_not_see_pushed_mail_twice(self):
         self.msg("s1", "join", "--name", "one")
@@ -335,6 +335,154 @@ class Names(Base):
         self.env.update(CLAUDE_CODE_ENTRYPOINT="cli", PASEO_MSG_AUTO="0")
         self.assertEqual(self.fire("s2", "SessionStart"), (0, "", ""))
         self.assertNotIn("claude,", self.msg(None, "who"))
+
+
+class Groups(Base):
+    A, B = "11111111-a", "22222222-b"
+
+    def setUp(self):
+        super().setUp()
+        self.paseo([(self.A, "Ann", "idle", "claude/x"),
+                    (self.B, "Bob", "idle", "antigravity/x")])
+
+    def sends(self):
+        f = self.tmp / "sent"
+        return (f.read_text() if f.exists() else "").split("send\n")[1:]
+
+    def test_one_message_reaches_several_and_says_who_else_got_it(self):
+        self.assertIn("sent to @ann, @bob", self.msg("s1", "send", "ann,bob", "status?"))
+        self.assertEqual([s.split("\n")[0] for s in self.sends()], [self.A, self.B])
+        self.assertIn("-> @ann, @bob: status?", self.sends()[0])
+        self.assertIn("wakes the sender only", self.sends()[0])
+        self.assertIn("You are @ann on", self.sends()[0])
+        self.assertIn("You are @bob on", self.sends()[1])
+
+    def test_a_person_is_answered_and_not_called_an_agent(self):
+        self.msg(None, "send", "ann,bob", "ideas?")
+        self.assertIn("Answer with this command", self.sends()[0])
+        self.assertNotIn("not the user", self.sends()[0])
+        self.reply(self.A, self.ref(1), "sqlite")
+        self.msg(None, "reply", self.ref(1), "bob, agree?")
+        self.assertIn("@ann: another agent, not the user", self.sends()[3])
+        self.assertNotIn("@sam: another", self.sends()[3])
+
+    def test_all_means_open_agents_here_but_not_the_sender(self):
+        self.paseo([(self.A, "Ann", "idle", "claude/x"),
+                    (self.B, "Bob", "closed", "claude/x")])
+        self.msg("s1", "join", "--name", "one")
+        self.msg("s2", "join", "--name", "two")
+        out = self.msg("s1", "send", "all", "hi", code=1)   # s2 is not listening
+        self.assertIn("sent to @ann\n", out)
+        self.assertIn("@two is not listening", out)
+        self.assertNotIn("@bob", out)
+
+    def ref(self, n):
+        return f"{next((self.tmp / 'store/boards').glob('alpha*')).stem}#{n}"
+
+    def reply(self, agent, *args, code=0):
+        out = subprocess.run([sys.executable, str(MSG), "reply", *args], text=True,
+                             capture_output=True, cwd=self.repo,
+                             env={**self.env, "PASEO_AGENT_ID": agent})
+        self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+        return out.stdout
+
+    def test_a_reply_wakes_the_sender_and_the_group_catches_up_later(self):
+        self.msg("s1", "join", "--name", "one")
+        self.msg("s1", "send", "ann,bob", "ideas?")
+        p = self.start_listener("s1", "one")
+        self.assertIn("sent to @one\n", self.reply(self.A, self.ref(1), "use sqlite"))
+        self.assertIn("use sqlite", p.communicate(timeout=5)[1])
+        self.assertEqual(len(self.sends()), 2, "bob must not be woken by ann's reply")
+        self.msg("s1", "reply", self.ref(1), "bob, agree?")
+        to_ann, to_bob = self.sends()[2:]
+        self.assertIn("use sqlite", to_bob)
+        self.assertNotIn("use sqlite", to_ann)
+        self.assertNotIn("ideas?", to_bob)
+
+    def test_each_sees_the_others_answer_whoever_was_first(self):
+        self.msg(None, "send", "ann,bob", "pick a fruit")
+        self.reply(self.B, self.ref(1), "mango")
+        self.reply(self.A, self.ref(1), "persimmon")
+        self.msg(None, "reply", self.ref(1), "--all", "what did the other pick?")
+        to_ann, to_bob = self.sends()[2:]
+        self.assertIn("mango", to_ann)
+        self.assertNotIn("persimmon", to_ann)
+        self.assertIn("persimmon", to_bob)
+        self.assertNotIn("mango", to_bob)
+
+    def test_reply_all_wakes_the_group(self):
+        self.msg("s1", "join", "--name", "one")
+        self.msg("s1", "send", "ann,bob", "ideas?")
+        out = self.reply(self.A, "--all", self.ref(1), "stop, I broke main", code=1)
+        self.assertIn("sent to @bob", out)
+        self.assertEqual(self.sends()[2].split("\n")[0], self.B)
+
+    def test_group_replies_show_in_a_terminal_session_that_is_only_copied(self):
+        for s, n in (("s1", "one"), ("s2", "two"), ("s3", "three")):
+            self.msg(s, "join", "--name", n)
+        self.msg("s1", "send", "two,ann", "ideas?", code=1)
+        self.fire("s2", "UserPromptSubmit")
+        self.reply(self.A, self.ref(1), "use sqlite", code=1)
+        self.assertIn("use sqlite", self.fire("s2", "UserPromptSubmit")[1])
+        self.assertNotIn("use sqlite", self.fire("s3", "UserPromptSubmit")[1])
+
+    def test_reply_reaches_a_session_on_another_project(self):
+        other = self.make_repo("beta")
+        self.msg("s9", "join", "--name", "nine", cwd=other)
+        self.msg("s9", "send", "ann", "hello", cwd=other)
+        self.reply(self.A, self.ref(1), "hi nine", code=1)
+        _, out, _ = self.fire("s9", "UserPromptSubmit")
+        self.assertIn("hi nine", out)
+
+    def test_messages_from_the_first_version_still_read(self):
+        self.msg("s1", "join", "--name", "one")
+        board = self.tmp / "store/boards" / (self.ref_board() + ".jsonl")
+        board.write_text(json.dumps({"n": 1, "at": 1, "from": "old", "from_id": "cli-old",
+                                     "to": "one", "to_id": "claude-s1", "text": "hey"}) + "\n")
+        self.assertIn("@old -> @one: hey", self.fire("s1", "UserPromptSubmit")[1])
+
+    def ref_board(self):
+        rec = json.loads((self.tmp / "store/members/claude-s1.json").read_text())
+        return rec["board"]
+
+    def test_chat_talks_to_a_group_and_shows_replies_live(self):
+        import pty
+        import select
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(self.repo)
+            os.execvpe(sys.executable, [sys.executable, str(MSG), "chat"], self.env)
+        seen = ""
+
+        def until(text="", ready=None):
+            """Read until text shows. macOS line editing blocks if nobody reads."""
+            nonlocal seen
+            ready = ready or (lambda: text in seen)
+            end = time.time() + 8
+            while not ready() and time.time() < end:
+                if select.select([fd], [], [], 0.1)[0]:
+                    try:
+                        seen += os.read(fd, 65536).decode()
+                    except OSError:
+                        break
+            self.assertIn(text, seen)
+
+        until("nobody yet> ")
+        os.write(fd, b"@ann @bob which db?\n")
+        until("@ann, @bob> ")
+        self.assertEqual(len(self.sends()), 2)
+        self.assertIn("in chat", self.msg("s1", "who"))
+        self.reply(self.A, self.ref(1), "sqlite")
+        until("@ann -> @")
+        until("sqlite")
+        os.write(fd, b"and why?\n")
+        until(ready=lambda: len(self.sends()) == 4)
+        self.assertEqual(len(self.sends()), 4, seen)
+        self.assertIn("sqlite", self.sends()[3])      # bob gets ann's answer too
+        self.assertEqual(seen.count("which db?"), 1, seen)
+        os.write(fd, b"/quit\n")
+        until(ready=lambda: os.waitpid(pid, os.WNOHANG)[0])
+        os.close(fd)
 
 
 class Antigravity(Base):

@@ -53,6 +53,15 @@ project's board, and keeps one background process that waits for direct
 messages and wakes the session. `claude -p` and SDK runs are left out. Set
 `PASEO_MSG_AUTO=0` to turn this off and use `join` by hand.
 
+### Group chat
+
+To talk to several agents at once, run this in the project's folder. Each line
+you type goes to all of them, and their replies appear as they arrive:
+
+```bash
+python3 <checkout>/skills/msg/scripts/msg.py chat ann,bob
+```
+
 ### Antigravity
 
 `agy` agents inside Paseo need nothing. For `agy` in a terminal, install the
