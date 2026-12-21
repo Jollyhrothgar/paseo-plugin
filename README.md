@@ -7,7 +7,7 @@ glance, and a manager that plans multi-agent work with you and runs it.
 | Skill | What it does |
 | --- | --- |
 | `/paseo:manage` | Place work, launch agents, follow them (board), message them, let agents message each other, rename, "move", answer permissions, clean up |
-| `/paseo:msg` | Find agents by readable names, name them, and message them: Claude Code and Antigravity sessions in a terminal, and Paseo agents, over one message board per project |
+| `/paseo:msg` | Find agents by readable names, name them, and message them: Claude Code in a terminal or the desktop app, Antigravity in a terminal, and Paseo agents, over one message board per project |
 | `/paseo:lumbergh` | Plan an initiative with you, run each unit in its own workspace, re-check every result, report, never merge |
 
 It builds on Paseo's own skills (`paseo`, `paseo-handoff`, `paseo-advisor`,
@@ -45,7 +45,9 @@ python3 skills/msg/scripts/tests/test_msg.py
 ## Message boards
 
 There is no server. A board is a JSONL file under `~/.local/state/paseo-msg`
-(override with `PASEO_MSG_HOME`), shared by every worktree of a repo. Anything
+(override with `PASEO_MSG_HOME`), shared by every worktree of a repo and shown
+under the project's name in Paseo. `--project <name>` works on another
+project's board from anywhere, such as a Claude desktop session. Anything
 running as your user can read and write the boards, so keep secrets off them.
 
 A `SessionStart` hook names each new Claude Code session, lists it on its

@@ -38,7 +38,8 @@ Usage:
   msg.py join [--name <name>] | leave
   msg.py boards
 
-Common options: --project <path> (default: current directory), --as <name>.
+Common options: --project <Paseo project name or folder> (default: here),
+--as <name>.
 
 Exit codes: 0 ok; 1 posted, but the recipient could not be woken; 2 error.
 
@@ -60,6 +61,7 @@ import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 HOME = Path(os.environ.get("PASEO_MSG_HOME") or Path.home() / ".local/state/paseo-msg")
@@ -162,26 +164,80 @@ def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40].strip("-")
 
 
+def paseo_projects() -> list[tuple[str, str]]:
+    """(name as Paseo shows it, folder) of every Paseo project."""
+    out = []
+    for p in load(PASEO_HOME / "projects" / "projects.json") or []:
+        root = p.get("rootPath")
+        if root and not p.get("archivedAt"):
+            name = p.get("customName") or p.get("displayName") or ""
+            if name in ("", "main", "master", "trunk"):      # the checkout's folder
+                name = Path(root).parent.name
+            out.append((name, os.path.realpath(root)))
+    return out
+
+
+def project_root(path: str) -> str:
+    """What a repo's worktrees share; else the Paseo project folder; else path."""
+    common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common:
+        return os.path.realpath(common)
+    tops = [r for _, r in paseo_projects() if path == r or path.startswith(r + os.sep)]
+    return max(tops, key=len, default=path)
+
+
+def digits(root: str) -> str:
+    return hashlib.sha256(root.encode()).hexdigest()[:6]
+
+
 def board_for(path: str) -> str:
     """Same board for every worktree of a repo; else the Paseo project folder."""
     path = os.path.realpath(os.path.expanduser(path))
     if not os.path.isdir(path):
         raise MsgError(f"no such folder: {path}")
-    common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if common:
-        root = os.path.realpath(common)
-        remote = git(path, "config", "--get", "remote.origin.url")
-        name = (re.sub(r"\.git/?$", "", remote).rstrip("/").split("/")[-1] if remote
-                else Path(root).parent.name if Path(root).name == ".git"
-                else Path(root).name)
-    else:
-        root = path
-        for p in load(PASEO_HOME / "projects" / "projects.json") or []:
-            top = os.path.realpath(p.get("rootPath") or "/nonexistent")
-            if path == top or path.startswith(top + os.sep):
-                root = top
-        name = Path(root).name
-    return f"{slug(name) or 'project'}-{hashlib.sha256(root.encode()).hexdigest()[:6]}"
+    root = project_root(path)
+    # The digits are the identity: a board outlives a renamed remote.
+    old = next((HOME / "boards").glob(f"*-{digits(root)}.jsonl"), None)
+    if old:
+        return old.stem
+    remote = git(path, "config", "--get", "remote.origin.url")
+    name = (re.sub(r"\.git/?$", "", remote).rstrip("/").split("/")[-1] if remote
+            else Path(root).parent.name if Path(root).name == ".git"
+            else Path(root).name)
+    return f"{slug(name) or 'project'}-{digits(root)}"
+
+
+@lru_cache(maxsize=None)
+def project_labels() -> dict[str, str]:
+    labels: dict[str, str] = {}
+    for name, root in paseo_projects():
+        if os.path.isdir(root):
+            labels.setdefault(digits(project_root(root)), name)
+    return labels
+
+
+def label(board: str | None) -> str:
+    """A board's project by the name Paseo shows, for people to read."""
+    if not board:
+        return "(folder is gone)"
+    return project_labels().get(board[-6:]) or board[:-7]
+
+
+def find_project(spec: str) -> str:
+    """Folder of a project given as a Paseo name, part of one, or a path."""
+    known = paseo_projects()
+    want = slug(spec)
+    exact = [r for n, r in known if want and slug(n) == want]
+    if exact:
+        return exact[0]
+    path = os.path.realpath(os.path.expanduser(spec))
+    if os.path.isdir(path):
+        return path
+    hits = [(n, r) for n, r in known if want and want in slug(n)]
+    if len(hits) == 1:
+        return hits[0][1]
+    raise MsgError(f"{'several projects match' if hits else 'no project matches'} "
+                   f"{spec}: " + ", ".join(n for n, _ in hits or known))
 
 
 def workspace_title(cwd: str) -> str | None:
@@ -217,10 +273,15 @@ def slug_words(text: str) -> list[str]:
     return [w for w in re.split(r"[^a-z0-9]+", re.sub(r"['\u2019]", "", text.lower())) if w]
 
 
+def title_name(title: str) -> str:
+    """A short title as it is; the telling words of a long one."""
+    return slug(title) if len(title.split()) <= 4 else topic(title) or slug(title)
+
+
 def session_name(kind: str, cwd: str, title: str | None) -> str:
     """Name for a terminal session that nobody named."""
     if title and slug(title):
-        return slug(title)
+        return title_name(title)
     about = topic(workspace_title(cwd) or "") or slug(
         git(cwd, "branch", "--show-current") or Path(cwd).name)[:24].strip("-")
     return f"{about or 'session'}-{kind}"
@@ -383,7 +444,7 @@ def digest(msgs: list[dict], board: str, reader: str, name: str) -> str:
             break
         shown.insert(0, line)
         size += len(line)
-    head = f"You are @{name} on the {board} message board. {len(msgs)} new."
+    head = f"You are @{name} on the {label(board)} message board. {len(msgs)} new."
     peers = sorted({m["from"] for m in msgs if not m["from_id"].startswith("person-")})
     if peers:
         head += (f" {', '.join('@' + p for p in peers)}: another agent, not the "
@@ -509,11 +570,11 @@ def text_arg(words: list[str]) -> str:
 
 def cmd_join(args, mid, cwd):
     with lock():
-        me = ensure_member(mid, cwd, args.name, move=True)
+        me = ensure_member(mid, args.view, args.name, move=True)
         recent = messages(me["board"])[-5:]
     if args.name:
         show_name(me, args.name)
-    print(f"joined {me['board']} as @{me['name']}")
+    print(f"joined {label(me['board'])} as @{me['name']}")
     if me["kind"] == "claude" and not is_listening(mid):
         print("direct messages will wake this session once this turn ends")
     for m in recent:
@@ -540,7 +601,8 @@ def cmd_name(args, mid, cwd):
     new = args.words[-1]
     target = {"id": mid, "cwd": cwd, "board": None}
     if len(args.words) == 2:
-        target = find_agent(args.words[0], directory(cwd, closed=True))
+        target = find_agent(args.words[0], directory(args.view, closed=True),
+                            here=board_for(args.view))
     with lock():
         old = load(member_path(target["id"]))
         m = ensure_member(target["id"], target["cwd"], new)
@@ -607,7 +669,7 @@ def directory(cwd: str, closed: bool = False) -> list[dict]:
                                        r["closed"], r["name"]))
 
 
-def find_agent(who: str, rows: list[dict], me: str = "") -> dict:
+def find_agent(who: str, rows: list[dict], me: str = "", here: str = "") -> dict:
     """By name or ID, else by a part of a name or title that fits only one.
 
     A partial match looks at this project's open agents, then at every open
@@ -625,8 +687,7 @@ def find_agent(who: str, rows: list[dict], me: str = "") -> dict:
         want = slug(who)
         fits = [r for r in rows if want and r["id"] != me and (
             want in r["name"] or r["kind"] == "agent" and want in slug_all(r["about"]))]
-        home = rows[0]["board"] if rows else None
-        groups = ([r for r in fits if not r["closed"] and r["board"] == home],
+        groups = ([r for r in fits if not r["closed"] and r["board"] == here],
                   [r for r in fits if not r["closed"]], fits)
         hits = next((g for g in groups if g), [])
         if len(hits) == 1:
@@ -642,25 +703,26 @@ def slug_all(text: str) -> str:
 
 
 def cmd_who(args, mid, cwd):
-    here = board_for(cwd)
-    rows = directory(cwd, closed=args.all)
+    here = board_for(args.view)
+    rows = directory(args.view, closed=args.all)
     shown = rows if args.all else [r for r in rows if r["board"] == here]
     if args.json:
         keep = ("name", "id", "board", "state", "closed", "about", "cwd")
-        print(json.dumps([{**{k: r[k] for k in keep}, "you": r["id"] == mid}
+        print(json.dumps([{**{k: r[k] for k in keep}, "you": r["id"] == mid,
+                           "project": label(r["board"])}
                           for r in shown], indent=1))
         return
     board = None
     for r in shown:
         if r["board"] != board:
             board = r["board"]
-            print(f"{board or '(folder is gone)'}"
+            print(f"{label(board)}"
                   f"{'  (this project)' if board == here else ''}")
         you = "  (you)" if r["id"] == mid else ""
         print(f"  @{r['name']:<32} {r['state']:<30} {r['short']:<8}"
               f"{r['about'][:60]}{you}")
     if not shown:
-        print(f"nobody on {here}")
+        print(f"nobody on {label(here)}")
     elsewhere = sum(1 for r in rows if r["board"] != here)
     if elsewhere and not args.all:
         print(f"{elsewhere} more on other projects: who --all")
@@ -683,12 +745,12 @@ def find_agents(spec: str, rows: list[dict], me: str, here: str) -> list[dict]:
         if not found:
             away = [f"@{r['name']}" for r in rows if not r["closed"]
                     and r["kind"] == "agent" and r["board"] != here]
-            raise MsgError(f"no other agents are open on {here}" + (
+            raise MsgError(f"no other agents are open on {label(here)}" + (
                 f". On other projects, by name: {', '.join(away[:8])}" if away else ""))
         return found
     found = []
     for who in filter(None, (w.strip() for w in spec.split(","))):
-        r = find_agent(who, rows, me)
+        r = find_agent(who, rows, me, here)
         if r["id"] == me:
             raise MsgError(f"@{r['name']} is you")
         if r["id"] not in {f["id"] for f in found}:
@@ -778,8 +840,8 @@ def report(m: dict, board: str, woken: list, missed: list) -> int:
 
 def cmd_send(args, mid, cwd):
     text = text_arg(args.text)
-    here = board_for(cwd)
-    to = find_agents(args.to, directory(cwd, closed=True), mid, here)
+    here = board_for(args.view)
+    to = find_agents(args.to, directory(args.view, closed=True), mid, here)
     board = (to[0]["board"] or here) if len(to) == 1 else here
     with lock():
         me = ensure_member(mid, cwd)
@@ -836,7 +898,7 @@ def roster(rows: list[dict], here: str, me: str) -> str:
         ["No other agents are open on this project."]
     if far:
         out += ["On other projects (use the name; @all leaves them out):"]
-        out += [line(r, re.sub(r"-\w{6}$", "", r["board"] or "folder is gone"))
+        out += [line(r, label(r["board"]))
                 for r in far]
     return "\n".join(out)
 
@@ -846,9 +908,9 @@ def cmd_chat(args, mid, cwd):
     import readline      # noqa: F401  line editing for input()
     import threading
     mid = f"person-{slug(getpass.getuser())}"
-    board = board_for(cwd)
+    board = board_for(args.view)
     with lock():
-        me = ensure_member(mid, cwd, move=(load(member_path(mid)) or {}).get("board") != board)
+        me = ensure_member(mid, args.view, move=(load(member_path(mid)) or {}).get("board") != board)
         old = messages(board)
         mark_read(me)
     held = (HOME / "listening" / mid).open("a")
@@ -884,15 +946,15 @@ def cmd_chat(args, mid, cwd):
 
     def aim(spec):
         nonlocal group, thread
-        found = find_agents(spec, directory(cwd), mid, board)
+        found = find_agents(spec, directory(args.view), mid, board)
         if {r["id"] for r in found} != {r["id"] for r in group}:
             thread = None
         group = found
 
-    print(f"{board}, you are @{me['name']}. Start a line with @name (or @a @b, or "
+    print(f"{label(board)}, you are @{me['name']}. Start a line with @name (or @a @b, or "
           "@all) to pick who you are talking to;\nthe next lines go to the same "
           "agents. /who  /post <note>  /quit")
-    print(roster(directory(cwd), board, mid))
+    print(roster(directory(args.view), board, mid))
     if old:
         print("Recent:")
     for m in old[-10:]:
@@ -914,7 +976,7 @@ def cmd_chat(args, mid, cwd):
             if line in ("/quit", "/q"):
                 break
             if line == "/who":
-                print(roster(directory(cwd), board, mid))
+                print(roster(directory(args.view), board, mid))
                 continue
             if line.startswith("/post "):
                 with lock():
@@ -952,7 +1014,7 @@ def cmd_read(args, mid, cwd):
         new = {m["n"] for m in unread(me)} if board == me["board"] else set()
         if board == me["board"]:
             mark_read(me)
-    print(f"{board}, you are @{me['name']}")
+    print(f"{label(board)}, you are @{me['name']}  [{board}]")
     for m in msgs[-args.n:]:
         print(("* " if m["n"] in new else "  ") + show(m))
     if not msgs:
@@ -963,7 +1025,7 @@ def cmd_boards(args, mid, cwd):
     for p in sorted((HOME / "boards").glob("*.jsonl")):
         msgs = messages(p.stem)
         if msgs:
-            print(f"{p.stem:<32} {len(msgs):>4} messages, last: "
+            print(f"{label(p.stem):<32} {len(msgs):>4} messages, last: "
                   f"{show(msgs[-1])[:90]}")
 
 
@@ -1002,8 +1064,8 @@ def follow_title(me: dict, title: str | None) -> str | None:
     if title and title != me.get("title"):
         me["title"] = title
         taken = {m["name"] for m in members() if m["id"] != me["id"] and not m.get("ended")}
-        if slug(title) and slug(title) not in taken:
-            me.update(name=slug(title), auto=False)
+        if slug(title) and title_name(title) not in taken:
+            me.update(name=title_name(title), auto=False)
         save(member_path(me["id"]), me)
     return None
 
@@ -1047,8 +1109,8 @@ def cmd_hook(args, mid, cwd):
             save(member_path(member), me)
     parts = []
     if first and me["kind"] != "agent" and event in ("SessionStart", "PreInvocation"):
-        parts.append(f"This session is @{me['name']} on the {me['board']} message "
-                     "board, where other agents can message it. The msg skill "
+        parts.append(f"This session is @{me['name']} on the {label(me['board'])} "
+                     "message board, where other agents can message it. The msg skill "
                      "lists and messages them.")
     if new:
         parts.append(digest(new, me["board"], member, me["name"]))
@@ -1071,7 +1133,8 @@ def cmd_hook(args, mid, cwd):
 
 def main(argv: list[str] | None = None) -> int:
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--project", help="a folder in the project (default: here)")
+    common.add_argument("--project", help="Paseo project name, part of one, or a folder "
+                        "(default: here)")
     common.add_argument("--as", dest="as_name", metavar="NAME",
                         help="speak as this name (CLIs with no identity of their own)")
     ap = argparse.ArgumentParser(description=__doc__,
@@ -1108,10 +1171,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("event")
     p.add_argument("member")
     args = ap.parse_args(argv)
-    # --project picks the board to look at. Only `join` makes it the home board.
-    here = args.project if args.cmd in ("join", "who", "chat") else None
-    cwd = os.path.realpath(os.path.expanduser(here or os.getcwd()))
+    cwd = os.path.realpath(os.getcwd())
     try:
+        # --project picks the board to look at; only `join` makes it home.
+        if args.project:
+            args.project = find_project(args.project)
+        args.view = args.project or cwd
         return globals()[f"cmd_{args.cmd}"](args, my_id(args.as_name), cwd) or 0
     except MsgError as exc:
         print(f"msg: {exc}", file=sys.stderr)

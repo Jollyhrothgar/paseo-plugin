@@ -6,6 +6,7 @@ Run: python3 test_msg.py
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -337,6 +338,55 @@ class Names(Base):
         self.assertNotIn("claude,", self.msg(None, "who"))
 
 
+class Projects(Base):
+    A, B = "11111111-a", "22222222-b"
+
+    def setUp(self):
+        super().setUp()
+        self.beta = self.make_repo("beta") / ""
+        self.paseo([(self.A, "Ann", "idle", "claude/x")])
+        agents = json.loads((self.tmp / "agents.json").read_text())
+        agents.append({**agents[0], "id": self.B, "name": "Bob", "cwd": str(self.beta)})
+        (self.tmp / "agents.json").write_text(json.dumps(agents))
+        (self.tmp / "paseo/projects/projects.json").write_text(json.dumps([
+            {"rootPath": str(self.repo), "displayName": "main", "customName": "Song Book"},
+            {"rootPath": str(self.beta), "displayName": "beta", "customName": None}]))
+
+    def test_projects_go_by_the_name_paseo_shows(self):
+        self.assertRegex(self.msg("s1", "who"), r"^Song Book  \(this project\)\n  @ann ")
+        out = self.msg("s1", "who", "--all")
+        self.assertRegex(out, r"\nbeta\n  @bob ")
+
+    def test_project_option_takes_a_name_or_part_of_one(self):
+        for spec in ("Song Book", "song-book", "song", str(self.repo)):
+            out = self.msg("s1", "who", "--project", spec, cwd=self.beta)
+            self.assertIn("Song Book  (this project)", out)
+        self.assertIn("Song Book, beta", self.msg("s1", "who", "--project", "zzz", code=2))
+
+    def test_send_all_to_another_project(self):
+        self.msg("s1", "join", "--name", "desk")
+        out = self.msg("s1", "send", "--project", "beta", "all", "hi")
+        self.assertIn("sent to @bob\n", out)
+        self.assertNotIn("@ann", out)
+        self.assertIn("Song Book, you are @desk", self.msg("s1", "read"))
+        ref = re.search(r"\S+#1", out)[0]
+        out = subprocess.run([sys.executable, str(MSG), "reply", ref, "hello desk"],
+                             env={**self.env, "PASEO_AGENT_ID": self.B}, text=True,
+                             cwd=self.beta, capture_output=True)
+        self.assertEqual(out.returncode, 1, out.stderr)     # desk is not listening
+        self.assertIn("hello desk", self.fire("s1", "UserPromptSubmit")[1])
+
+    def test_a_board_outlives_a_new_remote(self):
+        self.msg("s1", "post", "before")
+        subprocess.run(["git", "-C", str(self.repo), "remote", "add", "origin",
+                        "https://example.com/x/renamed.git"], check=True)
+        self.assertIn("before", self.msg("s2", "read"))
+
+    def test_a_long_session_title_becomes_a_short_name(self):
+        self.fire("s1", "SessionStart", session_title="Job search: poll LinkedIn and Gmail for replies")
+        self.assertIn("@job-search-poll ", self.msg(None, "who"))
+
+
 class Groups(Base):
     A, B = "11111111-a", "22222222-b"
 
@@ -379,7 +429,7 @@ class Groups(Base):
     def test_all_with_nobody_here_names_agents_elsewhere(self):
         other = self.make_repo("beta")
         out = self.msg("s1", "send", "all", "hi", cwd=other, code=2)
-        self.assertRegex(out, r"no other agents are open on beta-\w+\. "
+        self.assertRegex(out, r"no other agents are open on beta\. "
                               r"On other projects, by name: @ann, @bob")
         chat = self.msg(None, "chat", cwd=other, stdin="hello\n/who\n")
         self.assertEqual(chat.count("No other agents are open on this project"), 2)

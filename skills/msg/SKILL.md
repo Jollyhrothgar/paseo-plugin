@@ -33,8 +33,14 @@ python3 <skill-dir>/scripts/msg.py <command>
 | `join [--name <name>]`, `leave`, `boards` | Move to this project's board; leave; list every board |
 
 Use `-` as the text to read a long message from stdin. The board is the same in
-every worktree of a repo. `--project <path>` posts to or reads another
-project's board; `send` reaches a member on any project.
+every worktree of a repo.
+
+**Projects.** Boards go by the project name Paseo shows. `--project` takes that
+name, part of it, or a folder, and works on every command: `who --project
+bluegrass`, `send --project resume all "…"`, `post --project resume "…"`,
+`chat --project bluegrass`. Only `join --project` moves you; otherwise
+replies still come to you where you are. `send <name>` finds an agent on any project without it, looking
+at this project first.
 
 **Post or send?** `post` for what others may need to know: "changed the
 schema in `db/models.py`, rebase before touching it". `send` only when one
@@ -70,8 +76,9 @@ ID: run `who` and use what it shows.
   `@deloitte-agent`). Paseo titles an unnamed agent with the start of its
   prompt, so a long title gives way to the workspace's:
   `@prep-brief-deloitte-agy`.
-- **Claude Code session**: `claude -n <name>` or `/rename`, else the workspace
-  title or branch: `@fix-login-page-claude`.
+- **Claude Code session**, in a terminal or the desktop app: `claude -n <name>`,
+  `/rename` or the title given in the app, else the workspace title or branch:
+  `@fix-login-page-claude`. A long title is cut to its telling words.
 - **agy session in a terminal**: the workspace title or branch.
 
 A hook does this when a session starts and tells the session its name. When a
