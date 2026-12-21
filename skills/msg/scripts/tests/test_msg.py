@@ -376,6 +376,18 @@ class Groups(Base):
         self.assertIn("@two is not listening", out)
         self.assertNotIn("@bob", out)
 
+    def test_all_with_nobody_here_names_agents_elsewhere(self):
+        other = self.make_repo("beta")
+        out = self.msg("s1", "send", "all", "hi", cwd=other, code=2)
+        self.assertRegex(out, r"no other agents are open on beta-\w+\. "
+                              r"On other projects, by name: @ann, @bob")
+        chat = self.msg(None, "chat", cwd=other, stdin="hello\n/who\n")
+        self.assertEqual(chat.count("No other agents are open on this project"), 2)
+        self.assertRegex(chat, r"@ann +paseo, idle +alpha\n")
+        self.assertIn("not sent", chat)
+        self.msg(None, "chat", cwd=other, stdin="@ann hello from beta\n")
+        self.assertIn("hello from beta", self.sends()[0])
+
     def ref(self, n):
         return f"{next((self.tmp / 'store/boards').glob('alpha*')).stem}#{n}"
 
@@ -468,6 +480,7 @@ class Groups(Base):
             self.assertIn(text, seen)
 
         until("nobody yet> ")
+        self.assertRegex(seen, r"Here:\s+@ann +paseo, idle")
         os.write(fd, b"@ann @bob which db?\n")
         until("@ann, @bob> ")
         self.assertEqual(len(self.sends()), 2)

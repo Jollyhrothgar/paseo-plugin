@@ -681,7 +681,10 @@ def find_agents(spec: str, rows: list[dict], me: str, here: str) -> list[dict]:
         found = [r for r in rows if r["board"] == here and not r["closed"]
                  and r["id"] != me and r["kind"] in ("agent", "claude", "agy")]
         if not found:
-            raise MsgError(f"no other agents are open on {here}")
+            away = [f"@{r['name']}" for r in rows if not r["closed"]
+                    and r["kind"] == "agent" and r["board"] != here]
+            raise MsgError(f"no other agents are open on {here}" + (
+                f". On other projects, by name: {', '.join(away[:8])}" if away else ""))
         return found
     found = []
     for who in filter(None, (w.strip() for w in spec.split(","))):
@@ -820,6 +823,24 @@ def cmd_reply(args, mid, cwd):
     return report(m, board, woken, missed)
 
 
+def roster(rows: list[dict], here: str, me: str) -> str:
+    """Who a chat on this board can reach: everyone here, Paseo agents elsewhere."""
+    rows = [r for r in rows if not r["closed"] and r["id"] != me]
+    near = [r for r in rows if r["board"] == here]
+    far = [r for r in rows if r["board"] != here and r["kind"] == "agent"]
+
+    def line(r, where=""):
+        return f"  @{r['name']:<32} {r['state']:<22} {where or r['about'][:50]}"
+
+    out = ["Here:"] + [line(r) for r in near] if near else \
+        ["No other agents are open on this project."]
+    if far:
+        out += ["On other projects (use the name; @all leaves them out):"]
+        out += [line(r, re.sub(r"-\w{6}$", "", r["board"] or "folder is gone"))
+                for r in far]
+    return "\n".join(out)
+
+
 def cmd_chat(args, mid, cwd):
     """A person's live view of one board: type to a group, see every message."""
     import readline      # noqa: F401  line editing for input()
@@ -871,8 +892,11 @@ def cmd_chat(args, mid, cwd):
     print(f"{board}, you are @{me['name']}. Start a line with @name (or @a @b, or "
           "@all) to pick who you are talking to;\nthe next lines go to the same "
           "agents. /who  /post <note>  /quit")
+    print(roster(directory(cwd), board, mid))
+    if old:
+        print("Recent:")
     for m in old[-10:]:
-        print(show(m))
+        print("  " + show(m))
     try:
         if args.to:
             aim(args.to)
@@ -890,7 +914,7 @@ def cmd_chat(args, mid, cwd):
             if line in ("/quit", "/q"):
                 break
             if line == "/who":
-                cmd_who(argparse.Namespace(all=False, json=False), mid, cwd)
+                print(roster(directory(cwd), board, mid))
                 continue
             if line.startswith("/post "):
                 with lock():
@@ -907,7 +931,8 @@ def cmd_chat(args, mid, cwd):
             if not line:
                 continue
             if not group:
-                print("say who it is for: @name, or @all")
+                print("  not sent: start with who it is for, @name or @all "
+                      "(/who lists them)")
                 continue
             m, _, missed = deliver(me, group, text_arg([line]), board, thread)
             thread = thread or m["n"]
