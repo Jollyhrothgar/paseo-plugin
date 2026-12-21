@@ -32,10 +32,11 @@ Lumbergh needs Paseo's built-in tools (`create_agent` with subscriptions,
   Once the plan is approved, create the plan workspace and launch Lumbergh in
   it:
   - Plan workspace: `paseo workspace create --isolation managed --title
-    "[Plan] <initiative>"` where the daemon supports it (daemon 0.18.2
-    refuses: "Update the host to use projectless workspaces"); otherwise a
-    worktree workspace in the initiative's main repo via `paseo:manage`,
-    titled `[Plan] <initiative>`, branch `plan/<slug>`.
+    "[Plan] <initiative>" --json`. On daemon 0.22 this makes a projectless
+    workspace at `~/.paseo/workspaces/<id>`, listed under "No project". An
+    older daemon refuses ("Update the host to use projectless workspaces");
+    then use a worktree workspace in the initiative's main repo via
+    `paseo:manage`, titled `[Plan] <initiative>`, branch `plan/<slug>`.
   - Write the approved plan to `<plan-cwd>/.lumbergh/plan.json` (in a git
     worktree, add `.lumbergh/` to the file `git rev-parse --git-path
     info/exclude` names, so it is never committed).

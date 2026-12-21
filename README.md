@@ -39,7 +39,7 @@ python3 skills/manage/scripts/tests/test_board.py
 
 ## Notes
 
-Behaviour the skills rely on was observed on 2026-12-20 with the Paseo CLI
-0.22.0 against a 0.18.2 daemon; facts that may change with a newer daemon are
-marked in `skills/manage/SKILL.md`. Check `paseo status --json` →
-`daemonVersion`.
+Behaviour the skills rely on was observed on 2026-12-20 with Paseo CLI and
+daemon 0.22.0; a few facts seen only on the older 0.18.2 daemon are marked in
+`skills/manage/SKILL.md`. Check `paseo status --json` → `daemonVersion`: the
+daemon runs the old version until it restarts.

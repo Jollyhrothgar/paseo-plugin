@@ -19,7 +19,8 @@ Reads only. Sources:
   paseo workspace ls --json         workspaces (title, project, isolation, cwd)
   paseo ls -g --json                agents (status, backgroundWork, workspaceId)
   paseo inspect <id> --json         PendingPermissions and Mode, live agents only
-  ~/.paseo/projects/workspaces.json branch and base, when present
+  ~/.paseo/projects/workspaces.v2.json (or workspaces.json on older
+                                    daemons) branch and base, when present
   gh pr list --head <branch>        PR state, only with --prs
 
 Usage:
@@ -39,7 +40,12 @@ import sys
 from pathlib import Path
 
 PASEO_HOME = Path(os.environ.get("PASEO_HOME", Path.home() / ".paseo"))
-WORKSPACES_JSON = PASEO_HOME / "projects" / "workspaces.json"
+# Daemon 0.22 writes workspaces.v2.json; older daemons only workspaces.json.
+WORKSPACES_JSON = next(
+    (p for p in (PASEO_HOME / "projects" / "workspaces.v2.json",
+                 PASEO_HOME / "projects" / "workspaces.json") if p.exists()),
+    PASEO_HOME / "projects" / "workspaces.json",
+)
 LIVE = {"running", "idle", "error"}
 
 
@@ -138,7 +144,8 @@ def build(project: str | None, prs: bool, show_all: bool) -> list[dict]:
             })
         entry = {
             "workspaceId": wid, "title": w.get("name"), "project": w.get("project"),
-            "isolation": w.get("isolation"), "cwd": w.get("cwd"),
+            "isolation": w.get("isolation"), "status": w.get("status"),
+            "cwd": w.get("cwd"),
             "branch": meta.get("branch"), "base": meta.get("baseBranch"),
             "agents": rows, "closed_agents": closed,
         }
@@ -158,7 +165,8 @@ def render(board: list[dict]) -> str:
             lines.append(f"\n{current or '(no project)'}")
         where = e["branch"] or e["cwd"]
         pr = f"  {e['pr']}" if e.get("pr") else ""
-        lines.append(f"  [{e['isolation']}] {e['title']}  ({e['workspaceId']}, {where}){pr}")
+        flag = "  << needs you" if e.get("status") == "attention" else ""
+        lines.append(f"  [{e['isolation']}] {e['title']}  ({e['workspaceId']}, {where}){pr}{flag}")
         if not e["agents"]:
             note = f"{e['closed_agents']} closed" if e["closed_agents"] else "no agents"
             lines.append(f"      - no live agents ({note})")
