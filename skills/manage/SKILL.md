@@ -110,6 +110,11 @@ manager, whose log shows `[Message received] <worker title>`. To set up a
 reporting line, put the receiver's agent ID in the sender's prompt with the
 exact report format you want back.
 
+**Terminal sessions, and notes for a whole project.** `paseo send` reaches
+only Paseo agents, by ID. To find an agent by name, reach a Claude Code or `agy`
+session in a terminal, or leave a note every agent on a project will see, use
+`paseo:msg`.
+
 **Parent and child.** An agent that runs `paseo run` (or `create_agent`)
 gets a native child: `ParentAgentId` is the caller, the child lands in the
 caller's workspace unless `--workspace` says otherwise, and with

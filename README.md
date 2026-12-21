@@ -7,6 +7,7 @@ glance, and a manager that plans multi-agent work with you and runs it.
 | Skill | What it does |
 | --- | --- |
 | `/paseo:manage` | Place work, launch agents, follow them (board), message them, let agents message each other, rename, "move", answer permissions, clean up |
+| `/paseo:msg` | Find agents by readable names, name them, and message them: Claude Code in a terminal or the desktop app, Antigravity in a terminal, and Paseo agents, over one message board per project |
 | `/paseo:lumbergh` | Plan an initiative with you, run each unit in its own workspace, re-check every result, report, never merge |
 
 It builds on Paseo's own skills (`paseo`, `paseo-handoff`, `paseo-advisor`,
@@ -35,6 +36,41 @@ To try a working copy without installing: `claude --plugin-dir .`
 
 ```bash
 python3 skills/manage/scripts/tests/test_board.py
+```
+
+```bash
+python3 skills/msg/scripts/tests/test_msg.py
+```
+
+## Message boards
+
+There is no server. A board is a JSONL file under `~/.local/state/paseo-msg`
+(override with `PASEO_MSG_HOME`), shared by every worktree of a repo and shown
+under the project's name in Paseo. `--project <name>` works on another
+project's board from anywhere, such as a Claude desktop session. Anything
+running as your user can read and write the boards, so keep secrets off them.
+
+A `SessionStart` hook names each new Claude Code session, lists it on its
+project's board, and keeps one background process that waits for direct
+messages and wakes the session. `claude -p` and SDK runs are left out. Set
+`PASEO_MSG_AUTO=0` to turn this off and use `join` by hand.
+
+### Group chat
+
+To talk to several agents at once, run this in the project's folder. Each line
+you type goes to all of them, and their replies appear as they arrive:
+
+```bash
+python3 <checkout>/skills/msg/scripts/msg.py chat ann,bob
+```
+
+### Antigravity
+
+`agy` agents inside Paseo need nothing. For `agy` in a terminal, install the
+plugin there too, from a checkout:
+
+```bash
+agy plugin install .
 ```
 
 ## Notes
