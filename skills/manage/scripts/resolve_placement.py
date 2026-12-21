@@ -12,8 +12,10 @@ trunk's project and creates a fresh worktree workspace under it. An existing
 local workspace sitting on the trunk is never reused for a new unit.
 
 Reads (read-only):
-  ~/.paseo/projects/projects.json          projectId, rootPath, customName
-  ~/.paseo/projects/workspaces.json        workspaceId, projectId, cwd, kind
+  `paseo project ls --json`                projectId, name, path (live)
+  ~/.paseo/projects/projects.json          fallback when the CLI is unusable
+  ~/.paseo/projects/workspaces.v2.json     workspaceId, projectId, cwd, kind
+                                           (workspaces.json on older daemons)
   `paseo workspace ls --json`              live cross-check (best effort)
 
 Writes nothing unless --create is passed, and then only a workspace, never a
@@ -46,7 +48,13 @@ from pathlib import Path
 
 PASEO_HOME = Path(os.environ.get("PASEO_HOME", Path.home() / ".paseo"))
 PROJECTS_JSON = PASEO_HOME / "projects" / "projects.json"
-WORKSPACES_JSON = PASEO_HOME / "projects" / "workspaces.json"
+# Daemon 0.22 writes workspaces.v2.json and leaves workspaces.json frozen at
+# the migration; older daemons write only workspaces.json.
+WORKSPACES_JSON = next(
+    (p for p in (PASEO_HOME / "projects" / "workspaces.v2.json",
+                 PASEO_HOME / "projects" / "workspaces.json") if p.exists()),
+    PASEO_HOME / "projects" / "workspaces.json",
+)
 
 
 # --------------------------------------------------------------------------- io
@@ -98,6 +106,29 @@ def paseo_workspaces(host: str | None) -> list[dict] | None:
         return json.loads(out.stdout)
     except json.JSONDecodeError:
         return None
+
+
+def live_projects() -> list[dict] | None:
+    """Active projects from `paseo project ls --json`, in the on-disk shape.
+
+    The CLI is the live source (`projectId`, `name`, `path`); the name it
+    reports is the one Mike sees, so it maps to `customName`. None when the
+    CLI is unusable, so the caller can fall back to projects.json.
+    """
+    exe = paseo_bin()
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "project", "ls", "--json"],
+                             capture_output=True, text=True, timeout=30)
+        rows = json.loads(out.stdout) if out.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return None
+    if not isinstance(rows, list):
+        return None
+    return [{"projectId": r["projectId"], "rootPath": r["path"],
+             "customName": r.get("name"), "displayName": Path(r["path"]).name}
+            for r in rows if r.get("projectId") and r.get("path")]
 
 
 # ------------------------------------------------------------------- git identity
@@ -355,10 +386,10 @@ def main() -> int:
         return 3
 
     # ---- local host
-    projects = active(_load(PROJECTS_JSON, []))
+    projects = live_projects() or active(_load(PROJECTS_JSON, []))
     workspaces = active(_load(WORKSPACES_JSON, []))
     if not projects:
-        die(f"no active projects in {PROJECTS_JSON}")
+        die(f"no active projects from `paseo project ls` or {PROJECTS_JSON}")
 
     by_id = {p["projectId"]: p for p in projects}
 

@@ -29,9 +29,10 @@ Paseo tools the upstream skill describes (`create_agent`, `send_agent_prompt`,
 subscriptions); from Claude Code or a terminal, use the CLI below.
 
 Check versions first: `paseo --version` (CLI) and `paseo status --json` →
-`daemonVersion`. The daemon only picks up an app update when it restarts.
-Facts marked *(0.18.2)* below were observed on daemon 0.18.2 with CLI 0.22.0
-and may differ on a newer daemon.
+`daemonVersion`. The daemon only picks up an app update when it restarts (see
+"Recover after a daemon restart"). Behaviour below was observed on 2026-12-20
+with CLI and daemon 0.22.0 unless marked *(0.18.2)*, which means it was seen
+only on the older daemon.
 
 ## Follow: the board
 
@@ -48,9 +49,11 @@ class Paseo's own `status` hides:
 | `working` | Running, nothing pending | Leave it |
 | `idle: background` | Turn ended but its own background job still runs (`backgroundWork.count > 0`) | Not done; check later |
 | `idle` | Done, or waiting for a person | Read `paseo logs <id> --tail 20` and the deliverable |
+| `closed` | Session not loaded (after a daemon restart, or finished long ago) | A message resumes it with its conversation |
 | `!! Always Ask` | Agent is in mode `default` | `paseo agent mode <id> auto` |
 
-Never call a unit done from its status. Check the deliverable: the PR, the
+`<< needs you` on a workspace line is Paseo's own `attention` state. Never
+call a unit done from its status. Check the deliverable: the PR, the
 report file, the diff.
 
 ## Place and launch
@@ -69,8 +72,9 @@ paseo run --no-wait --workspace <workspaceId> \
   creates a project, and never reuses a local workspace sitting on a trunk
   for new work. Exit `3` means ask Mike; exit `2` means stop and report.
 - Without `--new-branch` the branch and folder are a random animal name;
-  without `--base` Paseo cuts from local `main`. `--base main` also meant
-  local main *(0.18.2)*, so write `origin/main`; for a stack, `refs/heads/<parent>`.
+  without `--base` Paseo cuts from local `main` *(0.18.2)*. `--base main`
+  meant local main on 0.18.2 and `origin/main` on 0.22, so always write the
+  ref out: `origin/main`, or `refs/heads/<parent>` for a stack.
 - **Always pass `--mode auto`.** Without it a Claude agent starts in Always
   Ask and stalls on its first tool call. The `claude-opus-auto` profile
   (Settings → Host → Agent profiles) carries the same settings for the app
@@ -154,10 +158,10 @@ Report first; act only when Mike says to apply.
 3. Before archiving a worktree workspace, in its folder:
    `git status --porcelain` must be empty and `git rev-list --count @{u}..HEAD`
    must be `0` (or the PR merged). **Archiving deletes the worktree
-   directory.** On daemon 0.18.2 it did so with exit 0 and no warning even
-   with an untracked file, an uncommitted change and an unpushed commit; only
-   the local branch survived. Upstream says a newer daemon refuses with
-   warnings; check anyway.
+   directory**; only the local branch survives. Daemon 0.22 refuses when files
+   are uncommitted (`WORKSPACE_ARCHIVE_BLOCKED`, lists them, changes nothing)
+   but does not warn about unpushed commits. Daemon 0.18.2 deleted dirty trees
+   with no warning. Never pass `--force` without Mike's word.
 4. Apply: `paseo workspace archive <workspace-id>` (takes its agents with it),
    then `paseo archive <agent-id>` for stray closed agents.
 5. Re-run the board; the survivors should be exactly the keeps.
@@ -166,11 +170,29 @@ Leftover local branches of merged PRs: delete with
 `git -C <trunk> branch -D <branch>` only when the tip equals the PR's
 `headRefOid`, and only on Mike's word.
 
+## Recover after a daemon restart
+
+`paseo daemon restart` keeps the supervisor and replaces the worker. Observed
+going from 0.18.2 to 0.22.0: every agent with a live process came back
+`closed` (not archived), their workspaces turned `attention`, and background
+jobs those agents had started were killed. Conversations survive.
+
+1. Before restarting, save the board (`board.py --json`) and note every
+   `working`, `blocked` and `idle: background` agent, with the command of any
+   background job (`paseo logs <id> --filter tools --tail 10`).
+2. After, run the board. For each agent that was mid-task, check its
+   deliverable and `paseo logs <id> --tail 3`: an agent that had already
+   written its final report needs nothing.
+3. Resume an interrupted one with a queued message saying what was killed and
+   what to re-run: `paseo send <id> --behavior queue --prompt-file <f>
+   --no-wait`. A closed agent starts a new turn with its old conversation.
+   Confirm on the board that it shows `idle: background` or `working` again.
+
 ## Stop and ask
 
 - The resolver exits `3`, or a project would have to be created.
 - A message to an agent that Mike hasn't seen.
 - A permission you can't judge from the agent's task.
 - Any archive with uncommitted or unpushed work.
-- Restarting the daemon (`paseo daemon restart`): it may interrupt running
-  agents. Mike decides when.
+- Restarting the daemon: it closes running agents and kills their
+  background jobs. Mike decides when; then recover as above.
