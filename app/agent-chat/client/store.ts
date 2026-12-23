@@ -7,6 +7,7 @@ import { useSyncExternalStore } from "react";
 function store<T extends object>(value: T) {
   const listeners = new Set<() => void>();
   return {
+    get: () => value,
     set(change: Partial<T>) {
       value = { ...value, ...change };
       for (const tell of listeners) tell();

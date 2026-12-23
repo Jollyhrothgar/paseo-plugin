@@ -40,7 +40,24 @@ export function Messages({ theme, board }: { theme: Theme; board: string }) {
 
   // Follow new messages unless he scrolled up; hold still when older ones load above.
   const list = useRef<any>(null);
-  const at = useRef({ y: 0, height: 0, view: 0, atEnd: true, older: false });
+  const at = useRef({ y: 0, height: 0, view: 0, atEnd: true, older: false, settling: false, last: 0 });
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  /** A phone applies a new size after telling us, and animates it with the keyboard: go again. */
+  function toEnd() {
+    const go = () => {
+      if (at.current.settling) list.current?.scrollToEnd({ animated: false });
+    };
+    at.current.settling = true;
+    go();
+    requestAnimationFrame(go);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => {
+      go();
+      at.current.settling = false;
+    }, 350);
+  }
 
   if (page.error) {
     return (
@@ -56,22 +73,32 @@ export function Messages({ theme, board }: { theme: Theme; board: string }) {
       style={{ flex: 1 }}
       contentContainerStyle={{ padding: 16, gap: 14 }}
       scrollEventThrottle={50}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="on-drag"
       onLayout={(e) => {
         at.current.view = e.nativeEvent.layout.height;
-        if (at.current.atEnd) list.current?.scrollToEnd({ animated: false });
+        if (at.current.atEnd) toEnd();
+      }}
+      onScrollBeginDrag={() => {
+        at.current.settling = false;
       }}
       onScroll={({ nativeEvent: e }) => {
         at.current.y = e.contentOffset.y;
+        if (at.current.settling) return; // the list changed size; he did not scroll
         at.current.atEnd =
           e.contentOffset.y + e.layoutMeasurement.height > e.contentSize.height - 60;
       }}
       onContentSizeChange={(_w, height) => {
         const was = at.current;
+        const last = messages.at(-1);
+        // What he just sent is worth seeing, wherever he had scrolled to.
+        if (last && last.n > was.last && last.from_id === page.data?.you.id) was.atEnd = true;
+        was.last = last?.n ?? 0;
         if (was.older) {
           list.current?.scrollTo({ y: was.y + height - was.height, animated: false });
           was.older = false;
         } else if (was.atEnd) {
-          list.current?.scrollToEnd({ animated: false });
+          toEnd();
         }
         was.height = height;
       }}

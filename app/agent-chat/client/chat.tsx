@@ -1,12 +1,13 @@
 import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { useRef, useState } from "react";
+import { Keyboard, Pressable, Text, View } from "react-native";
 import { projects as group } from "../shared/compose";
 import { type Agent, agentsRpc, sendRpc } from "../shared/rpc";
 import { Composer } from "./composer";
 import { useBoards } from "./data";
+import { useKeyboardOverlap } from "./keyboard";
 import { Messages, missedBy } from "./messages";
 import { size } from "./parts";
 import { Roster } from "./roster";
@@ -17,6 +18,8 @@ export function ChatScreen({ theme, layout }: PluginScreenProps) {
   const loadAgents = useRpc(agentsRpc);
   const send = useRpc(sendRpc);
   const cache = useQueryClient();
+  const root = useRef<View>(null);
+  const covered = useKeyboardOverlap(root);
   const boards = useBoards();
   const { board: chosen, picked, text, sending, error, showing } = chat.use();
   const roster = useQuery({
@@ -60,8 +63,14 @@ export function ChatScreen({ theme, layout }: PluginScreenProps) {
           missedBy.set(`${result.board}#${result.message.n}`, result.missed);
         }
         // The next message goes to the same agents.
-        chat.set({ text: "", board: result.board, picked: result.message.to_ids ?? [] });
+        const written = chat.get().text; // he may have typed on while it was sent
+        chat.set({
+          text: written === text ? "" : written,
+          board: result.board,
+          picked: result.message.to_ids ?? [],
+        });
       } else if (result.closed.length) {
+        Keyboard.dismiss(); // the question comes up where the keyboard is
         setClosed(result.closed);
       } else {
         chat.set({ error: `Not sent: ${result.error}` });
@@ -101,7 +110,16 @@ export function ChatScreen({ theme, layout }: PluginScreenProps) {
   const showList = !layout.compact || listing || !board;
   const showChat = !layout.compact || !showList;
   return (
-    <View style={{ flex: 1, flexDirection: "row", backgroundColor: colors.surface0 }}>
+    <View
+      ref={root}
+      collapsable={false}
+      style={{
+        flex: 1,
+        flexDirection: "row",
+        paddingBottom: covered,
+        backgroundColor: colors.surface0,
+      }}
+    >
       {showList && (
         <View
           style={{
@@ -113,7 +131,10 @@ export function ChatScreen({ theme, layout }: PluginScreenProps) {
           {roster.isPending ? (
             <Text style={{ padding: 16, color: colors.foregroundMuted }}>Looking for agents…</Text>
           ) : (
-            <Roster {...{ theme, projects, board, picked }} onOpen={open} onPick={pick} />
+            <Roster
+              {...{ theme, projects, board, picked }}
+              compact={layout.compact}
+              onOpen={open} onPick={pick} />
           )}
           {layout.compact && board && (
             <Pressable
@@ -144,6 +165,7 @@ export function ChatScreen({ theme, layout }: PluginScreenProps) {
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Show agents"
+                hitSlop={14}
                 onPress={() => setListing(true)}
               >
                 <Icon name="Users" size={18} color={colors.foreground} />
@@ -163,6 +185,7 @@ export function ChatScreen({ theme, layout }: PluginScreenProps) {
           )}
           <Composer
             {...{ theme, agents, board, to, text, sending, error }}
+            compact={layout.compact}
             onText={(next) => chat.set({ text: next })}
             onRemove={pick}
             onSend={() => void submit()}

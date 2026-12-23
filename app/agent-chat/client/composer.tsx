@@ -1,12 +1,14 @@
-import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import { suggest, typedName } from "../shared/compose";
 import type { Agent } from "../shared/rpc";
 import { size, type Theme } from "./parts";
+import { growWithText } from "./web";
 
 interface Props {
   theme: Theme;
+  compact: boolean;
   agents: Agent[];
   board: string | null;
   to: Agent[];
@@ -19,10 +21,13 @@ interface Props {
 }
 
 export function Composer(props: Props) {
-  const { theme, agents, board, to, text, sending, error, onText, onRemove, onSend } = props;
+  const { theme, compact, agents, board, to, text, sending, error, onText, onRemove, onSend } = props;
   const { colors } = theme;
   const input = useRef<any>(null);
   const [at, setAt] = useState(0);
+  // Safari on a phone zooms the page into a box with smaller text.
+  const fontSize = compact ? Math.max(16, size(theme, "base")) : size(theme, "base");
+  const oneLine = Math.round(fontSize * 1.4) + 22;
   const typed = typedName(text);
   const offers = typed ? suggest(typed.part, agents, board) : [];
   const chosen = Math.min(at, offers.length - 1);
@@ -34,17 +39,18 @@ export function Composer(props: Props) {
     input.current?.focus();
   }
 
-  // Desktop and browser only; a phone's keyboard has its own return key.
+  // Desktop and browser only: on a phone, return starts a new line and the button sends.
   function key(e: any) {
+    if (Platform.OS !== "web") return;
     const { key: name, shiftKey, isComposing } = e.nativeEvent;
     if (isComposing || shiftKey) return;
     if (offers.length && (name === "ArrowDown" || name === "ArrowUp")) {
-      e.preventDefault?.();
+      e.preventDefault();
       setAt((chosen + (name === "ArrowDown" ? 1 : offers.length - 1)) % offers.length);
     } else if (offers.length && (name === "Tab" || name === "Enter")) {
-      e.preventDefault?.();
+      e.preventDefault();
       take(offers[chosen]);
-    } else if (name === "Enter" && e.preventDefault) {
+    } else if (name === "Enter") {
       e.preventDefault();
       if (ready) onSend();
     }
@@ -53,7 +59,16 @@ export function Composer(props: Props) {
   return (
     <View style={{ padding: 12, gap: 8, borderTopWidth: 1, borderTopColor: colors.border }}>
       {offers.length > 0 && (
-        <View style={{ borderRadius: 8, backgroundColor: colors.surface1, padding: 4 }}>
+        <ScrollView
+          keyboardShouldPersistTaps="always"
+          style={{
+            flexGrow: 0,
+            maxHeight: compact ? 190 : undefined,
+            borderRadius: 8,
+            backgroundColor: colors.surface1,
+          }}
+          contentContainerStyle={{ padding: 4 }}
+        >
           {offers.map((name, i) => (
             <Pressable
               key={name}
@@ -62,7 +77,8 @@ export function Composer(props: Props) {
               style={{
                 flexDirection: "row",
                 gap: 8,
-                padding: 6,
+                alignItems: "center",
+                padding: compact ? 10 : 6,
                 borderRadius: 6,
                 backgroundColor: i === chosen ? colors.surface2 : undefined,
               }}
@@ -73,7 +89,7 @@ export function Composer(props: Props) {
               </Text>
             </Pressable>
           ))}
-        </View>
+        </ScrollView>
       )}
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
         <Text style={{ color: colors.foregroundMuted, fontSize: size(theme, "sm") }}>
@@ -90,8 +106,8 @@ export function Composer(props: Props) {
               alignItems: "center",
               gap: 4,
               paddingHorizontal: 8,
-              paddingVertical: 2,
-              borderRadius: 10,
+              paddingVertical: compact ? 6 : 2,
+              borderRadius: 14,
               backgroundColor: colors.surface2,
             }}
           >
@@ -111,7 +127,6 @@ export function Composer(props: Props) {
           accessibilityLabel="Message"
           multiline
           value={text}
-          editable={!sending}
           onChangeText={(next) => {
             onText(next);
             setAt(0);
@@ -122,14 +137,16 @@ export function Composer(props: Props) {
           style={{
             flex: 1,
             minHeight: 40,
-            maxHeight: 160,
+            // iOS keeps the old height when the text is cleared for him, as sending does.
+            maxHeight: text === "" ? oneLine : compact ? 120 : 160,
+            ...growWithText,
             padding: 10,
             borderRadius: 8,
             borderWidth: 1,
             borderColor: colors.border,
             backgroundColor: colors.surface1,
             color: colors.foreground,
-            fontSize: size(theme, "base"),
+            fontSize,
           }}
         />
         <Pressable
