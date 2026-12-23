@@ -1029,6 +1029,27 @@ def cmd_boards(args, mid, cwd):
                   f"{show(msgs[-1])[:90]}")
 
 
+def one_shot() -> bool:
+    """Is this hook running under `claude -p "..."`?
+
+    Such a run waits for its background hooks, so a listener would hang it.
+    One started from a desktop session inherits that session's entrypoint, so
+    the command line decides. (Claude Code relabels one started from a terminal.)
+    """
+    if os.environ.get("CLAUDE_CODE_ENTRYPOINT", "cli") == "cli":
+        return False
+    pid = os.environ.get("CLAUDE_PID") or str(os.getppid())
+    try:
+        args = subprocess.run(["ps", "-ww", "-o", "args=", "-p", pid], text=True,
+                              capture_output=True, timeout=5).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    # With stream-json input it is a live session, as the desktop app runs it.
+    streams = "--input-format=stream-json" in args or \
+        "--input-format stream-json" in " ".join(args)
+    return bool({"-p", "--print"} & set(args)) and not streams
+
+
 def register(mid: str, data: dict) -> dict | None:
     """Name and list a session when it starts, so others can find it."""
     if os.environ.get("PASEO_MSG_AUTO") == "0":
@@ -1080,6 +1101,8 @@ def cmd_hook(args, mid, cwd):
     except json.JSONDecodeError:
         data = {}
     event, member = args.event, args.member
+    if member.startswith("claude-") and event in ("listen", "SessionStart") and one_shot():
+        return 0
     starting = data.get("hook_event_name") == "SessionStart" or event == "PreInvocation"
     me = register(member, data) if starting and not member.startswith("agent-") \
         else load(member_path(member))
