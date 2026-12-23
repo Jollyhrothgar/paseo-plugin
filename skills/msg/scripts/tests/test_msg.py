@@ -575,6 +575,129 @@ class Groups(Base):
         os.close(fd)
 
 
+class Json(Base):
+    """What the Paseo panel in app/agent-chat relies on."""
+    A, B = "11111111-a", "22222222-b"
+
+    def setUp(self):
+        super().setUp()
+        self.beta = self.make_repo("beta")
+        self.team(bob="idle")
+
+    def team(self, bob):
+        (self.tmp / "agents.json").write_text(json.dumps([
+            {"id": i, "name": n, "status": s, "provider": "claude/x", "cwd": str(c)}
+            for i, n, s, c in ((self.A, "Ann", "idle", self.repo),
+                               (self.B, "Bob", bob, self.repo),
+                               ("33333333-c", "Cy", "running", self.beta))]))
+
+    def json(self, *args, who=None, code=0, stdin=None):
+        out = subprocess.run([sys.executable, str(MSG), *args, "--json"], text=True,
+                             capture_output=True, cwd=self.repo, input=stdin,
+                             env={**self.env, **self.who_env(who)})
+        self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+        return json.loads(out.stdout)
+
+    def board(self, name="alpha"):
+        return next(r["board"] for r in self.json("who", "--all")
+                    if r["board"].startswith(name))
+
+    def answer(self, agent, ref, text, *flags):
+        out = subprocess.run([sys.executable, str(MSG), "reply", *flags, ref, text],
+                             env={**self.env, "PASEO_AGENT_ID": agent}, cwd=self.repo,
+                             text=True, capture_output=True)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def sent(self):
+        f = self.tmp / "sent"
+        return (f.read_text() if f.exists() else "").split("send\n")[1:]
+
+    def unread(self):
+        return {b["project"]: b["unread"] for b in self.json("boards")["boards"]}
+
+    def test_who_says_what_each_is_doing(self):
+        self.msg("s1", "join", "--name", "one")
+        self.team(bob="closed")
+        doing = {r["name"]: r["doing"] for r in self.json("who", "--all")}
+        self.assertEqual({k: doing[k] for k in ("ann", "bob", "cy", "one")},
+                         {"ann": "idle", "bob": "closed", "cy": "running",
+                          "one": "not listening"})
+        self.start_listener("s1", "one")
+        self.assertIn("listening", [r["doing"] for r in self.json("who")])
+
+    def test_send_names_the_woken_and_the_missed_and_is_from_the_person(self):
+        self.msg("s1", "join", "--name", "one")
+        out = self.json("send", "ann,one", "-", code=1, stdin="$(boom) `x`\nline 2")
+        self.assertEqual(out["woken"], ["@ann"])
+        self.assertIn("@one is not listening", out["missed"][0])
+        self.assertEqual(out["message"]["from_id"], "person-sam")
+        self.assertIn("$(boom) `x`\nline 2", self.sent()[0])
+        self.assertEqual(self.json("read")["messages"][-1]["text"], "$(boom) `x`\nline 2")
+
+    def test_names_at_the_start_win_over_the_picked_ones(self):
+        out = self.json("send", "--as-chat", self.B, "-", stdin="@ann which db?")
+        self.assertEqual((out["message"]["to"], out["message"]["text"]), (["ann"], "which db?"))
+        out = self.json("send", "--as-chat", "", "-", stdin="@all hi")
+        self.assertEqual(out["message"]["to"], ["ann", "bob"])
+        out = self.json("send", "--as-chat", self.B, "-", stdin="mail me @ann")
+        self.assertEqual(out["message"]["to"], ["bob"])
+        self.assertIn("say who", self.json("send", "--as-chat", "", "-", stdin="hi",
+                                           code=2)["error"])
+        self.assertIn("empty", self.json("send", "--as-chat", "", "-", stdin="@ann",
+                                         code=2)["error"])
+
+    def test_a_group_conversation_carries_on(self):
+        first = self.json("send", "--as-chat", "ann,bob", "ideas?")
+        self.answer(self.A, f"{first['board']}#1", "sqlite")
+        again = self.json("send", "--as-chat", "bob,ann", "agree?")
+        self.assertEqual(again["message"]["thread"], 1)
+        self.assertIn("sqlite", self.sent()[3 if self.sent()[3].startswith(self.B) else 2])
+        self.assertNotIn("thread", self.json("send", "--as-chat", "ann", "you?")["message"])
+
+    def test_closed_agents_are_named_and_only_the_confirmed_reopen(self):
+        self.team(bob="closed")
+        out = self.json("send", "ann,bob", "hi", code=2)
+        self.assertEqual(out["closed"], [{"id": self.B, "name": "bob"}])
+        self.json("send", "--reopen-only", self.A, "bob", "hi", code=2)
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.json("boards")["boards"], [])
+        self.json("send", "--reopen-only", self.B, "bob", "hi")
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_board_picks_the_project(self):
+        beta = self.board("beta")
+        self.assertEqual({r["board"] for r in self.json("who", "--board", beta)}, {beta})
+        out = self.json("send", "--as-chat", "--board", beta, "", "-", stdin="@all hi")
+        self.assertEqual((out["board"], out["message"]["to"]), (beta, ["cy"]))
+        self.assertEqual(self.json("read", "--board", beta)["messages"][0]["text"], "hi")
+        self.assertIn("not a board", self.json("read", "--board", "../x-aaaaaa", code=2)["error"])
+
+    def test_unread_replies_are_counted_per_board_until_read(self):
+        alpha, beta = self.board(), self.board("beta")
+        self.json("send", "ann", "a?")
+        self.json("send", "cy", "b?")
+        self.answer(self.A, f"{alpha}#1", "yes")
+        self.answer("33333333-c", f"{beta}#1", "no")
+        self.msg("agent", "post", "a note is not a reply")
+        self.assertEqual(self.unread(), {"alpha": 1, "beta": 1})
+        self.assertTrue(self.json("read", "--board", beta, "--peek")["messages"][-1]["new"])
+        self.assertEqual(self.unread(), {"alpha": 1, "beta": 1})
+        self.assertTrue(self.json("read", "--board", beta)["messages"][-1]["new"])
+        self.assertEqual(self.unread(), {"alpha": 1, "beta": 0})
+        self.assertFalse(self.json("read", "--board", beta)["messages"][-1]["new"])
+        # The terminal chat reads alpha, and moves home to beta and back.
+        self.msg(None, "chat", stdin="/quit\n")
+        self.msg(None, "chat", cwd=self.beta, stdin="/quit\n")
+        self.assertEqual(self.unread(), {"alpha": 0, "beta": 0})
+
+    def test_read_says_whether_there_is_more(self):
+        for i in range(1, 6):
+            self.msg(None, "post", f"p{i}")
+        page = self.json("read", "-n", "2")
+        self.assertEqual(([m["n"] for m in page["messages"]], page["more"]), ([4, 5], True))
+        self.assertFalse(self.json("read", "-n", "5")["more"])
+
+
 class Antigravity(Base):
     def text(self, out):
         return out["injectSteps"][0]["systemMessage"]["systemMessage"]

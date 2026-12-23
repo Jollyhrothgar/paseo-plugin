@@ -42,6 +42,10 @@ python3 skills/manage/scripts/tests/test_board.py
 python3 skills/msg/scripts/tests/test_msg.py
 ```
 
+```bash
+cd app/agent-chat && npm install && npm run typecheck && npm test
+```
+
 ## Message boards
 
 There is no server. A board is a JSONL file under `~/.local/state/paseo-msg`
@@ -63,6 +67,26 @@ you type goes to all of them, and their replies appear as they arrive:
 ```bash
 python3 <checkout>/skills/msg/scripts/msg.py chat ann,bob
 ```
+
+### Agent chat in the Paseo app
+
+The same chat as a panel inside Paseo, without a terminal. It is a Paseo app
+plugin in `app/agent-chat`, and needs Paseo 0.22.3 or newer with plugins
+enabled (Settings → Plugins). Keep a checkout of this repo and install it from
+there:
+
+```bash
+paseo plugin install <checkout>/app/agent-chat
+```
+
+Paseo then asks you to allow the plugin; its code runs unsandboxed, like any
+Paseo plugin. Open **Agent chat** at the top of the sidebar. Pick agents on the
+left, or start a message with `@name` or `@all`. The badge counts replies to
+you that you have not read.
+
+It reads and writes the boards only through `msg.py`: the one in the checkout,
+else the one in the installed Claude Code plugin. After `git pull`, run `paseo
+plugin reload agent-chat`. To remove it: `paseo plugin remove agent-chat`.
 
 ### Antigravity
 
