@@ -213,6 +213,33 @@ class Hooks(Base):
         self.assertEqual(self.fire("s2", "listen"), (0, "", ""))
 
 
+class OneShot(Base):
+    """`claude -p` started inside a desktop session, whose label it inherits."""
+
+    def under(self, *argv):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *argv])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.env.update(CLAUDE_CODE_ENTRYPOINT="claude-desktop", CLAUDE_PID=str(p.pid))
+
+    def test_a_one_shot_run_neither_joins_nor_listens(self):
+        self.under("-p", "say ok")
+        self.assertEqual(self.fire("s1", "SessionStart"), (0, "", ""))
+        self.assertEqual(self.fire("s1", "listen", "SessionStart"), (0, "", ""))
+        self.assertNotIn("claude", self.msg(None, "who"))
+
+    def test_a_resumed_one_shot_run_does_not_listen(self):
+        self.under("--args-from-env")
+        self.fire("s1", "SessionStart")
+        self.assertIn("claude", self.msg(None, "who"))
+        self.under("--resume", "s1", "--print", "say ok")
+        self.assertEqual(self.fire("s1", "listen", "Stop"), (0, "", ""))
+
+    def test_a_streaming_session_joins(self):
+        self.under("-p", "--input-format", "stream-json")
+        self.assertIn("message board", self.fire("s1", "SessionStart")[1])
+
+
 class PaseoAgents(Base):
     def sent(self):
         f = self.tmp / "sent"
