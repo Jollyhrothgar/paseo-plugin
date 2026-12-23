@@ -66,6 +66,8 @@ python3 <skill-dir>/scripts/msg.py chat ann,bob
 
 He types; every line goes to that group, and replies appear as they arrive.
 Starting a line with `@name` or `@all` changes who he is talking to.
+If he has the Agent chat panel in the Paseo app (`app/agent-chat` in this
+repo), that is the same chat without a terminal.
 
 ## Names
 

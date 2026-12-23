@@ -1,0 +1,6 @@
+{
+  "id": "agent-chat",
+  "name": "Agent chat",
+  "description": "Talk to your agents by name, over the message boards of the paseo Claude Code plugin",
+  "requirements": { "paseo": ">=0.22.3" }
+}

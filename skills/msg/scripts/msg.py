@@ -41,6 +41,9 @@ Usage:
 Common options: --project <Paseo project name or folder> (default: here),
 --as <name>.
 
+For programs: `who`, `boards`, `read` and `send` take --json, and `read`,
+`send` and `who` take --board <id from boards --json> in place of --project.
+
 Exit codes: 0 ok; 1 posted, but the recipient could not be woken; 2 error.
 
 State: $PASEO_MSG_HOME, default ~/.local/state/paseo-msg.
@@ -77,6 +80,17 @@ STOPWORDS = set("a an and are at by can do for from had has have how i in is it 
 
 class MsgError(Exception):
     pass
+
+
+class ClosedError(MsgError):
+    """Sending would start closed agents again; `rows` are those agents."""
+
+    def __init__(self, rows: list[dict]):
+        names = ", ".join(f"@{r['name']}" for r in rows)
+        super().__init__(f"{names} {'is' if len(rows) == 1 else 'are'} closed; --reopen "
+                         f"starts {'it' if len(rows) == 1 else 'them'} again with the old "
+                         "conversation")
+        self.rows = rows
 
 
 # --------------------------------------------------------------------- storage
@@ -240,6 +254,16 @@ def find_project(spec: str) -> str:
                    f"{spec}: " + ", ".join(n for n, _ in hits or known))
 
 
+def board_here(args) -> str:
+    """The board a command looks at: --board, --project, or this folder's."""
+    board = getattr(args, "board", None)
+    if not board:
+        return board_for(args.view)
+    if not re.fullmatch(r"[a-z0-9-]+-[0-9a-f]{6}", board):
+        raise MsgError(f"not a board ID: {board}")
+    return board
+
+
 def workspace_title(cwd: str) -> str | None:
     """Title of the Paseo workspace holding this folder, when it has one."""
     cwd = os.path.realpath(os.path.expanduser(cwd))
@@ -397,6 +421,8 @@ def ensure_member(mid: str, cwd: str, name: str | None = None,
         raise MsgError(f"@{name} is taken; use `join --name <name>`")
     msgs = messages(board)
     fresh = not me or me["board"] != board
+    if me and fresh and kind == "person":       # they still read the old one
+        me.setdefault("cursors", {})[me["board"]] = me["cursor"]
     me = {**(me or {}), "id": mid, "kind": kind, "key": key, "name": name,
           "auto": auto, "board": board, "cwd": cwd, "seen": time.time(),
           "cursor": (msgs[-1]["n"] if msgs else 0) if fresh else me["cursor"],
@@ -405,18 +431,39 @@ def ensure_member(mid: str, cwd: str, name: str | None = None,
     return me
 
 
-def unread(me: dict) -> list[dict]:
+def cursor(me: dict, board: str, msgs: list[dict]) -> int:
+    """How far I have read a board. A person reads boards besides their own;
+    one they never opened counts as read up to the last thing they wrote."""
+    if board == me["board"]:
+        return me["cursor"]
+    mine = max((m["n"] for m in msgs if m["from_id"] == me["id"]), default=0)
+    return me.get("cursors", {}).get(board, mine)
+
+
+def unread(me: dict, board: str | None = None) -> list[dict]:
     """Notes for everyone, mail to me, and replies in a group I am in."""
-    return [m for m in messages(me["board"])
-            if m["n"] > me["cursor"] and m["from_id"] != me["id"]
-            and m["n"] not in me["pushed"]
+    board = board or me["board"]
+    msgs = messages(board)
+    start = cursor(me, board, msgs)
+    pushed = me["pushed"] if board == me["board"] else ()
+    return [m for m in msgs
+            if m["n"] > start and m["from_id"] != me["id"]
+            and m["n"] not in pushed
             and (not m.get("to_ids") or is_for(m, me["id"])
                  or me["id"] in m.get("cc_ids", ()))]
 
 
-def mark_read(me: dict) -> None:
-    msgs = messages(me["board"])
-    me.update(cursor=msgs[-1]["n"] if msgs else 0, pushed=[], seen=time.time())
+def mark_read(me: dict, board: str | None = None, upto: int | None = None) -> None:
+    board = board or me["board"]
+    msgs = messages(board)
+    end = msgs[-1]["n"] if msgs else 0
+    if upto is not None:
+        end = max(cursor(me, board, msgs), min(upto, end))
+    if board == me["board"]:
+        me.update(cursor=end, pushed=[])
+    else:
+        me.setdefault("cursors", {})[board] = end
+    me["seen"] = time.time()
     save(member_path(me["id"]), me)
 
 
@@ -601,8 +648,8 @@ def cmd_name(args, mid, cwd):
     new = args.words[-1]
     target = {"id": mid, "cwd": cwd, "board": None}
     if len(args.words) == 2:
-        target = find_agent(args.words[0], directory(args.view, closed=True),
-                            here=board_for(args.view))
+        here = board_here(args)
+        target = find_agent(args.words[0], directory(here, closed=True), here=here)
     with lock():
         old = load(member_path(target["id"]))
         m = ensure_member(target["id"], target["cwd"], new)
@@ -623,9 +670,8 @@ def ago(t: float) -> str:
                 ((86400, "d"), (3600, "h"), (60, "m"), (1, "s")) if s >= n or n == 1)
 
 
-def directory(cwd: str, closed: bool = False) -> list[dict]:
-    """Everyone who can be messaged, this project's first."""
-    here = board_for(cwd)
+def directory(here: str, closed: bool = False) -> list[dict]:
+    """Everyone who can be messaged, those on board `here` first."""
     joined = members()
     known = {m["id"]: m for m in joined}
     agents = paseo_agents()
@@ -647,7 +693,7 @@ def directory(cwd: str, closed: bool = False) -> list[dict]:
             "id": f"agent-{a['id']}", "kind": "agent", "key": a["id"],
             "name": names[a["id"]], "board": rec["board"] if rec else boards[folder],
             "cwd": folder, "status": status, "closed": status == "closed",
-            "state": f"paseo, {status}", "short": a["id"][:7],
+            "state": f"paseo, {status}", "doing": status, "short": a["id"][:7],
             "about": a.get("name") or ""})
     for m in joined:
         if m["kind"] == "agent":
@@ -662,6 +708,7 @@ def directory(cwd: str, closed: bool = False) -> list[dict]:
                  "agy": "agy, reads at its next prompt",
                  "person": "person, " + ("in chat" if on else "reads the board")}.get(m["kind"], "reads when it checks")
         rows.append({**m, "closed": gone, "short": "",
+                     "doing": "closed" if gone else "listening" if on else "not listening",
                      "state": "ended" if gone else state,
                      "about": f"{workspace_title(m['cwd']) or Path(m['cwd']).name}"
                               f", seen {ago(m['seen'])} ago"})
@@ -703,11 +750,12 @@ def slug_all(text: str) -> str:
 
 
 def cmd_who(args, mid, cwd):
-    here = board_for(args.view)
-    rows = directory(args.view, closed=args.all)
+    here = board_here(args)
+    rows = directory(here, closed=args.all)
     shown = rows if args.all else [r for r in rows if r["board"] == here]
     if args.json:
-        keep = ("name", "id", "board", "state", "closed", "about", "cwd")
+        keep = ("name", "id", "key", "kind", "board", "state", "doing", "closed",
+                "about", "cwd")
         print(json.dumps([{**{k: r[k] for k in keep}, "you": r["id"] == mid,
                            "project": label(r["board"])}
                           for r in shown], indent=1))
@@ -761,15 +809,18 @@ def find_agents(spec: str, rows: list[dict], me: str, here: str) -> list[dict]:
 
 
 def deliver(me: dict, to: list[dict], text: str, board: str,
-            thread: int | None = None, reopen: bool = False) -> tuple[dict, list, list]:
+            thread: int | None = None,
+            reopen: bool | list[str] = False) -> tuple[dict, list, list]:
     """Record one message and wake everyone it is for.
 
+    `reopen` allows starting closed agents again: any, or those with these IDs.
     Returns the message, who was woken, and why each of the others was not.
     """
+    asleep = [r for r in to if r["closed"] and r["kind"] == "agent"
+              and reopen is not True and r["key"] not in (reopen or ())]
+    if asleep:
+        raise ClosedError(asleep)
     for r in to:
-        if r["closed"] and r["kind"] == "agent" and not reopen:
-            raise MsgError(f"@{r['name']} is closed; --reopen starts it again "
-                           "with its old conversation")
         if r["kind"] in ("claude", "agy") and r["board"] != board:
             raise MsgError(f"@{r['name']} is on {r['board']}, not {board}; "
                            "message it on its own")
@@ -838,14 +889,40 @@ def report(m: dict, board: str, woken: list, missed: list) -> int:
     return 1 if missed else 0
 
 
+def split_names(line: str) -> tuple[str | None, str]:
+    """A chat line's leading @names, as find_agents takes them, and the rest."""
+    names = re.match(r"((?:@[\w.-]+[,\s]*)+)(.*)", line, re.S)
+    if not names:
+        return None, line
+    return ",".join(re.findall(r"@([\w.-]+)", names[1])), names[2].strip()
+
+
+def conversation(me: dict, to: list[dict], board: str) -> int | None:
+    """The thread I last had with exactly these agents, to carry on with it."""
+    ids = {r["id"] for r in to}
+    last = next((m for m in reversed(messages(board))
+                 if m["from_id"] == me["id"] and set(m.get("to_ids", ())) == ids), None)
+    return last and (last.get("thread") or last["n"])
+
+
 def cmd_send(args, mid, cwd):
     text = text_arg(args.text)
-    here = board_for(args.view)
-    to = find_agents(args.to, directory(args.view, closed=True), mid, here)
+    if args.as_chat:
+        names, text = split_names(text)
+        args.to = names or args.to
+        if not text:
+            raise MsgError("empty message")
+    here = board_here(args)
+    to = find_agents(args.to, directory(here, closed=True), mid, here)
     board = (to[0]["board"] or here) if len(to) == 1 else here
     with lock():
         me = ensure_member(mid, cwd)
-    m, woken, missed = deliver(me, to, text, board, reopen=args.reopen)
+        thread = conversation(me, to, board) if args.as_chat else None
+    reopen = args.reopen or [i for i in (args.reopen_only or "").split(",") if i]
+    m, woken, missed = deliver(me, to, text, board, thread, reopen=reopen)
+    if args.json:
+        print(json.dumps({"board": board, "message": m, "woken": woken, "missed": missed}))
+        return 1 if missed else 0
     return report(m, board, woken, missed)
 
 
@@ -866,7 +943,7 @@ def cmd_reply(args, mid, cwd):
         ids = list(group)
     else:
         ids = [m["from_id"]]
-    rows = {r["id"]: r for r in directory(cwd, closed=True)}
+    rows = {r["id"]: r for r in directory(board, closed=True)}
     to = []
     for i in ids:
         rec = rows.get(i) or load(member_path(i))
@@ -908,7 +985,7 @@ def cmd_chat(args, mid, cwd):
     import readline      # noqa: F401  line editing for input()
     import threading
     mid = f"person-{slug(getpass.getuser())}"
-    board = board_for(args.view)
+    board = board_here(args)
     with lock():
         me = ensure_member(mid, args.view, move=(load(member_path(mid)) or {}).get("board") != board)
         old = messages(board)
@@ -938,15 +1015,18 @@ def cmd_chat(args, mid, cwd):
 
     def follow():
         while not stop.wait(0.5):
-            for m in messages(board):
-                if m["n"] > last[0]:
-                    last[0] = m["n"]
-                    if m["from_id"] != mid:
-                        say(show(m))
+            new = [m for m in messages(board) if m["n"] > last[0]]
+            for m in new:
+                last[0] = m["n"]
+                if m["from_id"] != mid:
+                    say(show(m))
+            if new:
+                with lock():
+                    mark_read(load(member_path(mid)) or me, board, upto=last[0])
 
     def aim(spec):
         nonlocal group, thread
-        found = find_agents(spec, directory(args.view), mid, board)
+        found = find_agents(spec, directory(board), mid, board)
         if {r["id"] for r in found} != {r["id"] for r in group}:
             thread = None
         group = found
@@ -954,7 +1034,7 @@ def cmd_chat(args, mid, cwd):
     print(f"{label(board)}, you are @{me['name']}. Start a line with @name (or @a @b, or "
           "@all) to pick who you are talking to;\nthe next lines go to the same "
           "agents. /who  /post <note>  /quit")
-    print(roster(directory(args.view), board, mid))
+    print(roster(directory(board), board, mid))
     if old:
         print("Recent:")
     for m in old[-10:]:
@@ -976,7 +1056,7 @@ def cmd_chat(args, mid, cwd):
             if line in ("/quit", "/q"):
                 break
             if line == "/who":
-                print(roster(directory(args.view), board, mid))
+                print(roster(directory(board), board, mid))
                 continue
             if line.startswith("/post "):
                 with lock():
@@ -986,10 +1066,9 @@ def cmd_chat(args, mid, cwd):
             if line.startswith("/"):
                 print("/who  /post <note>  /quit")
                 continue
-            names = re.match(r"((?:@[\w.-]+[,\s]*)+)(.*)", line, re.S)
+            names, line = split_names(line)
             if names:
-                aim(",".join(re.findall(r"@([\w.-]+)", names[1])))
-                line = names[2].strip()
+                aim(names)
             if not line:
                 continue
             if not group:
@@ -1009,11 +1088,20 @@ def cmd_chat(args, mid, cwd):
 def cmd_read(args, mid, cwd):
     with lock():
         me = ensure_member(mid, cwd)
-        board = board_for(args.project) if args.project else me["board"]
+        board = board_here(args) if args.project or args.board else me["board"]
         msgs = messages(board)
-        new = {m["n"] for m in unread(me)} if board == me["board"] else set()
-        if board == me["board"]:
-            mark_read(me)
+        # An agent's hook tells it what is new on its own board only.
+        mine = board == me["board"] or me["kind"] == "person"
+        new = {m["n"] for m in unread(me, board)} if mine else set()
+        if mine and not args.peek:
+            mark_read(me, board)
+    if args.json:
+        shown = msgs[-args.n:]
+        print(json.dumps({
+            "board": board, "project": label(board),
+            "you": {"id": mid, "name": me["name"]}, "more": len(msgs) > len(shown),
+            "messages": [{**m, "new": m["n"] in new} for m in shown]}))
+        return
     print(f"{label(board)}, you are @{me['name']}  [{board}]")
     for m in msgs[-args.n:]:
         print(("* " if m["n"] in new else "  ") + show(m))
@@ -1022,6 +1110,18 @@ def cmd_read(args, mid, cwd):
 
 
 def cmd_boards(args, mid, cwd):
+    if args.json:
+        me = load(member_path(mid))
+        out = []
+        for p in sorted((HOME / "boards").glob("*.jsonl")):
+            msgs = messages(p.stem)
+            if msgs:
+                # Notes to a whole project are not addressed to anyone.
+                new = [m for m in unread(me, p.stem) if m.get("to_ids")] if me else []
+                out.append({"board": p.stem, "project": label(p.stem), "last": msgs[-1],
+                            "unread": len(new)})
+        print(json.dumps({"home": str(HOME), "boards": out}))
+        return
     for p in sorted((HOME / "boards").glob("*.jsonl")):
         msgs = messages(p.stem)
         if msgs:
@@ -1160,13 +1260,15 @@ def main(argv: list[str] | None = None) -> int:
                         "(default: here)")
     common.add_argument("--as", dest="as_name", metavar="NAME",
                         help="speak as this name (CLIs with no identity of their own)")
+    by_id = argparse.ArgumentParser(add_help=False)
+    by_id.add_argument("--board", help="a board's ID, in place of --project")
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("join", parents=[common])
     p.add_argument("--name")
     sub.add_parser("leave", parents=[common])
-    p = sub.add_parser("who", parents=[common])
+    p = sub.add_parser("who", parents=[common, by_id])
     p.add_argument("--all", action="store_true",
                    help="every project, closed agents and ended sessions too")
     p.add_argument("--json", action="store_true")
@@ -1174,9 +1276,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("words", nargs="+", metavar="[agent] name")
     p = sub.add_parser("post", parents=[common])
     p.add_argument("text", nargs="+")
-    p = sub.add_parser("send", parents=[common])
+    p = sub.add_parser("send", parents=[common, by_id])
     p.add_argument("--reopen", action="store_true",
                    help="allow waking a closed Paseo agent")
+    p.add_argument("--reopen-only", metavar="IDS",
+                   help="allow it for these agent IDs (a,b,c) and no others")
+    p.add_argument("--as-chat", action="store_true",
+                   help="as `chat` does: @names that start the text replace <agents>, and "
+                        "the conversation with the same agents carries on")
+    p.add_argument("--json", action="store_true")
     p.add_argument("to")
     p.add_argument("text", nargs="+")
     p = sub.add_parser("reply", parents=[common])
@@ -1186,9 +1294,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("text", nargs="+")
     p = sub.add_parser("chat", parents=[common])
     p.add_argument("to", nargs="?")
-    p = sub.add_parser("read", parents=[common])
+    p = sub.add_parser("read", parents=[common, by_id])
     p.add_argument("-n", type=int, default=20)
-    sub.add_parser("boards", parents=[common])
+    p.add_argument("--peek", action="store_true", help="do not mark them read")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("boards", parents=[common])
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("hook", parents=[common])
     p.add_argument("--agy", action="store_true")
     p.add_argument("event")
@@ -1202,6 +1313,9 @@ def main(argv: list[str] | None = None) -> int:
         args.view = args.project or cwd
         return globals()[f"cmd_{args.cmd}"](args, my_id(args.as_name), cwd) or 0
     except MsgError as exc:
+        if getattr(args, "json", False):
+            closed = [{"id": r["key"], "name": r["name"]} for r in getattr(exc, "rows", [])]
+            print(json.dumps({"error": str(exc), "closed": closed}))
         print(f"msg: {exc}", file=sys.stderr)
         return 0 if args.cmd == "hook" else 2
 
